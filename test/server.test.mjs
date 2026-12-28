@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { clampTimeout, CodexAppServer, createMcpHandler, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
+import { clampTimeout, CodexAppServer, createMcpHandler, runDoctor, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
 import { ProviderRouter, classifyError } from "../src/providers.mjs";
 
 const SERVER_PATH = resolve(fileURLToPath(new URL(".", import.meta.url)), "../src/server.mjs");
@@ -117,7 +117,7 @@ rl.on("line", (line) => {
 
   try {
     const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "0.1.0");
+    assert.equal(init.result.serverInfo.version, "0.2.0");
 
     const list = await rpc(2, "tools/list");
     assert.equal(list.result.tools.length, TOOLS.length);
@@ -147,7 +147,7 @@ rl.on("line", (line) => {
     // Native review/start
     const rev = await rpc(8, "tools/call", { name: "codex_review", arguments: { cwd: tempDir, base: "main" } });
     assert.equal(rev.result.isError, false);
-    assert.equal(rev.result.content[0].text, "Reviewed baseBranch");
+    assert.match(rev.result.content[0].text, /^Reviewed baseBranch\n\n\[Usage\].*cache_hit=N\/A/);
 
     // Failed turn surfaces upstream error
     const fail = await rpc(9, "tools/call", { name: "codex_exec", arguments: { prompt: "FAIL_TURN", cwd: tempDir } });
@@ -245,7 +245,7 @@ rl.on("line", (line) => {
       params: { name: "codex_review", arguments: { cwd: tempDir, uncommitted: true } },
     });
     assert.equal(res.result.isError, false);
-    assert.equal(res.result.content[0].text, "diff_ok=true|effort=xhigh");
+    assert.match(res.result.content[0].text, /^diff_ok=true\|effort=xhigh\n\n\[Usage\].*cache_hit=N\/A/);
   } finally {
     handler.close();
     await rm(tempDir, { recursive: true, force: true });
@@ -299,4 +299,25 @@ test("missing codex binary (ENOENT) returns actionable error and never invokes f
   } finally {
     server.close();
   }
+});
+
+test("runDoctor reports env vars strictly as set/missing (never values or lengths) and flags missing CLI", async () => {
+  const secretVal = "sk-super-secret-value-999999";
+  const res = await runDoctor({
+    CODEX_BIN: "missing-codex-doctor-9999",
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p1",
+      providers: {
+        p1: { baseUrl: "https://p1.example.com/v1", wireApi: "responses", model: "m1", keyEnv: ["PRESENT_KEY", "ABSENT_KEY"] },
+      },
+    }),
+    PRESENT_KEY: secretVal,
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.output, /\[FAIL\] codex_cli:/);
+  assert.match(res.output, /PRESENT_KEY=set/);
+  assert.match(res.output, /ABSENT_KEY=missing/);
+  assert.ok(!res.output.includes(secretVal), "doctor must never leak secret values");
+  assert.ok(!res.output.includes(`len=${secretVal.length}`), "doctor must not print key length");
 });

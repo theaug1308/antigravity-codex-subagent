@@ -2,8 +2,8 @@
 // antigravity-codex-subagent: zero-dep MCP stdio <-> `codex app-server --stdio` bridge.
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -12,6 +12,8 @@ import {
   appendLedgerRecord,
   buildUsageRecord,
   formatUsageLines,
+  resolveCacheWarnThreshold,
+  resolveLedgerPath,
   resolveRoleEffort,
   ROLE_EFFORT,
   summarizeLedger,
@@ -21,7 +23,7 @@ import { ProviderRouter } from "./providers.mjs";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "antigravity-codex-subagent";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
 const SANDBOXES = new Set(["read-only", "workspace-write"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ROLES = Object.keys(ROLE_EFFORT);
@@ -40,7 +42,7 @@ export const TOOLS = [
   {
     name: "codex_exec",
     description:
-      "Delegate a subagent task to `codex app-server` using any configured OpenAI-compatible provider. Specify `role` (fixer/verify/reviewer/architect) to auto-select reasoning effort (medium/high/xhigh/max). Supports multi-turn `thread_id`, 429 key rotation, 503/timeout fallback, and token cost logging.",
+      "Delegate a subagent task to `codex app-server` using any configured OpenAI-compatible provider. Specify `role` (fixer/verify/reviewer/architect) to auto-select reasoning effort (medium/high/xhigh/max). Supports multi-turn `thread_id`, rate-limit key rotation with cooldown, fallback routing, and cache-aware cost logging.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -99,12 +101,13 @@ export const TOOLS = [
   {
     name: "codex_ledger",
     description:
-      "Inspect the subagent token cost ledger (cached/uncached input tokens, output tokens, provider, model, effort, and cache-hit warnings).",
+      "Inspect the subagent token cost ledger, estimated spend/savings, cache warnings, and live key-pool health.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         limit: { type: "number", description: "Number of recent runs to list (default 20, max 100, 0 for totals only)." },
+        format: { type: "string", enum: ["text", "json"], description: "Output format (`text` default or `json`)." },
       },
     },
   },
@@ -254,6 +257,7 @@ export class CodexAppServer {
   constructor(env = process.env, router = ProviderRouter.fromEnvironment(env)) {
     this.env = env;
     this.router = router;
+    this.cacheWarnThreshold = resolveCacheWarnThreshold(env);
     this.child = null;
     this.ready = null;
     this.processGen = 0;
@@ -261,6 +265,7 @@ export class CodexAppServer {
     this.pending = new Map();
     this.turns = new Map();
     this.threadMeta = new Map();
+    this.seenObservations = new Set();
   }
 
   #rememberThread(threadId, meta) {
@@ -408,8 +413,11 @@ export class CodexAppServer {
       if (text) tracker.items.push(text);
     } else if (msg.method === "thread/tokenUsage/updated" && params.tokenUsage?.last) {
       tracker.tokenUsage = params.tokenUsage.last;
+    } else if (msg.method === "thread/compacted") {
+      tracker.compacted = true;
     } else if (msg.method === "error") {
       tracker.lastError = params.error?.message || params.message || JSON.stringify(params);
+      tracker.willRetry = Boolean(params.willRetry);
       const httpCode = params.error?.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode;
       if (httpCode) tracker.lastStatusCode = httpCode;
     } else if (msg.method === "turn/completed") {
@@ -424,6 +432,7 @@ export class CodexAppServer {
           (turn.status === "interrupted" ? "Codex turn was interrupted." : `Turn ended with status "${turn.status ?? "unknown"}".`);
         const err = new Error(detail);
         if (tracker.lastStatusCode) err.statusCode = tracker.lastStatusCode;
+        if (tracker.willRetry) err.willRetry = true;
         if (turn.status === "interrupted") err.ambiguous = true;
         tracker.reject(err);
         return;
@@ -436,7 +445,7 @@ export class CodexAppServer {
         fromTurn.trim() ||
         tracker.deltas.trim() ||
         "(Codex completed with empty output)";
-      tracker.resolve({ text, tokenUsage: tracker.tokenUsage });
+      tracker.resolve({ text, tokenUsage: tracker.tokenUsage, compacted: tracker.compacted });
     }
   }
 
@@ -471,6 +480,8 @@ export class CodexAppServer {
         deltas: "",
         lastError: "",
         lastStatusCode: null,
+        willRetry: false,
+        compacted: false,
         resolve: (value) => finish(true, value),
         reject: (err) => finish(false, err),
       };
@@ -507,14 +518,32 @@ export class CodexAppServer {
     });
   }
 
-  async #finalizeUsage({ providerMeta, role, effort, tokenUsage }) {
-    if (!tokenUsage) return [];
+  async #finalizeUsage({ providerMeta, role, effort, tokenUsage, threadId, compacted, resetOrRotated }) {
+    let isBaseline = true;
+    if (threadId) {
+      const key = `${providerMeta?.id || "codex-default"}|${providerMeta?.model || "default"}|${threadId}`;
+      isBaseline = !this.seenObservations.has(key);
+      this.seenObservations.add(key);
+      if (this.seenObservations.size > MAX_THREAD_META) {
+        this.seenObservations.delete(this.seenObservations.values().next().value);
+      }
+    }
+
+    const hints = [];
+    if (resetOrRotated) hints.push("provider/key rotated or thread reset");
+    if (compacted) hints.push("context compacted");
+
+    const pricing = this.router.getPricing(providerMeta?.id, providerMeta?.model);
     const record = buildUsageRecord({
       provider: providerMeta?.name,
       model: providerMeta?.model,
       role,
       effort,
       tokenUsage,
+      pricing,
+      isBaseline,
+      cacheWarnThreshold: this.cacheWarnThreshold,
+      cacheHint: hints.length ? hints.join("; ") : null,
     });
     await appendLedgerRecord(record, this.env).catch(() => {});
     return formatUsageLines(record);
@@ -528,7 +557,7 @@ export class CodexAppServer {
     const preferredProvider = cfg.provider || pinnedMeta?.providerId || null;
     const effectiveModel = cfg.model ?? this.env.CODEX_DEFAULT_MODEL ?? null;
 
-    const { threadId, text, tokenUsage, notices, resetNotice, providerMeta } = await this.router.execute(
+    const { threadId, text, tokenUsage, compacted, notices, resetNotice, providerMeta } = await this.router.execute(
       preferredProvider,
       effectiveModel,
       async ({ threadOverride, providerMeta: meta, rotated }) => {
@@ -583,7 +612,13 @@ export class CodexAppServer {
             }),
           cfg.timeoutMs,
         );
-        return { threadId: activeThreadId, text: turnRes.text, tokenUsage: turnRes.tokenUsage, resetNotice: threadResetNotice };
+        return {
+          threadId: activeThreadId,
+          text: turnRes.text,
+          tokenUsage: turnRes.tokenUsage,
+          compacted: turnRes.compacted,
+          resetNotice: threadResetNotice,
+        };
       },
       { allowAmbiguousFallback: cfg.sandbox === "read-only" },
     );
@@ -593,6 +628,9 @@ export class CodexAppServer {
       role: cfg.role,
       effort: cfg.effort,
       tokenUsage,
+      threadId,
+      compacted,
+      resetOrRotated: Boolean(resetNotice || notices.length),
     });
     const headerLines = [...notices, ...(resetNotice ? [resetNotice] : [])];
     const parts = [];
@@ -614,7 +652,7 @@ export class CodexAppServer {
     await this.ensureStarted();
     const effectiveModel = cfg.model ?? this.env.CODEX_DEFAULT_MODEL ?? null;
 
-    const { text, tokenUsage, notices, providerMeta } = await this.router.execute(
+    const { text, tokenUsage, compacted, notices, providerMeta } = await this.router.execute(
       cfg.provider,
       effectiveModel,
       async ({ threadOverride }) => {
@@ -665,6 +703,9 @@ export class CodexAppServer {
       role: cfg.role,
       effort: cfg.effort,
       tokenUsage,
+      threadId: null,
+      compacted,
+      resetOrRotated: notices.length > 0,
     });
     const parts = [];
     if (notices.length) parts.push(notices.join("\n"));
@@ -679,6 +720,90 @@ export class CodexAppServer {
     this.ready = null;
     this.threadMeta.clear();
   }
+}
+
+export async function runDoctor(env = process.env) {
+  const checks = [];
+  let hasError = false;
+
+  const nodeMajor = Number(process.versions.node.split(".")[0]);
+  checks.push({
+    name: "node",
+    ok: nodeMajor >= 20,
+    detail: `v${process.versions.node}${nodeMajor >= 20 ? "" : " (requires >= 20)"}`,
+  });
+  if (nodeMajor < 20) hasError = true;
+
+  const codexBin = env.CODEX_BIN || "codex";
+  try {
+    const { stdout } = await execFileAsync(codexBin, ["--version"], { windowsHide: true, timeout: 10_000 });
+    checks.push({ name: "codex_cli", ok: true, detail: stdout.trim() || codexBin });
+  } catch (err) {
+    hasError = true;
+    checks.push({
+      name: "codex_cli",
+      ok: false,
+      detail: `failed to run "${codexBin}" (${err.code || err.message})`,
+    });
+  }
+
+  let router = null;
+  try {
+    router = ProviderRouter.fromEnvironment(env);
+    if (!router.enabled) {
+      checks.push({ name: "providers", ok: true, detail: "not configured (using ~/.codex/config.toml)" });
+    } else {
+      checks.push({
+        name: "providers",
+        ok: true,
+        detail: `default=${router.defaultProvider} fallback=[${router.fallbackOrder.join(", ")}]`,
+      });
+      for (const [id, p] of router.providers) {
+        const envStatus = p.envNames
+          .map((n) => `${n}=${typeof env[n] === "string" && env[n].trim() ? "set" : "missing"}`)
+          .join(", ");
+        const reviewMode = router.resolveReviewMode(id, null, env);
+        const ok = p.slots.length > 0;
+        if (!ok) hasError = true;
+        checks.push({
+          name: `provider:${id}`,
+          ok,
+          detail: `model=${p.model} wire=${p.wireApi} reviewMode=${reviewMode} pricing=${p.pricing ? "configured" : "none"} env=[${envStatus}]`,
+        });
+      }
+    }
+  } catch (err) {
+    hasError = true;
+    checks.push({ name: "providers", ok: false, detail: err.message });
+  }
+
+  const ledgerPath = resolveLedgerPath(env);
+  if (!ledgerPath) {
+    checks.push({ name: "ledger", ok: true, detail: "disabled (CODEX_LEDGER_FILE=off)" });
+  } else {
+    try {
+      if (existsSync(ledgerPath)) {
+        if (statSync(ledgerPath).isDirectory()) {
+          throw new Error("path is a directory");
+        }
+        accessSync(ledgerPath, constants.W_OK);
+      } else {
+        const parent = dirname(ledgerPath);
+        mkdirSync(parent, { recursive: true });
+        accessSync(parent, constants.W_OK);
+      }
+      checks.push({ name: "ledger", ok: true, detail: `writable (${ledgerPath})` });
+    } catch (err) {
+      hasError = true;
+      checks.push({ name: "ledger", ok: false, detail: `not writable: ${ledgerPath} (${err.code || err.message})` });
+    }
+  }
+
+  const threshold = resolveCacheWarnThreshold(env);
+  checks.push({ name: "cache_warn_threshold", ok: true, detail: String(threshold) });
+
+  const lines = checks.map((c) => `[${c.ok ? "OK" : "FAIL"}] ${c.name}: ${c.detail}`);
+  return { ok: !hasError, output: lines.join("\n"), checks };
 }
 
 export function createMcpHandler(env = process.env) {
@@ -709,8 +834,14 @@ export function createMcpHandler(env = process.env) {
         let text;
         if (params?.name === "codex_exec") text = await backend.exec(params.arguments);
         else if (params?.name === "codex_review") text = await backend.review(params.arguments);
-        else if (params?.name === "codex_ledger") text = await summarizeLedger(params.arguments?.limit, env);
-        else return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } };
+        else if (params?.name === "codex_ledger") {
+          text = await summarizeLedger(params.arguments?.limit, env, {
+            format: params.arguments?.format,
+            poolHealth: router.enabled ? router.getPoolHealth() : [],
+          });
+        } else {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } };
+        }
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: false } };
       } catch (err) {
         return {
@@ -728,20 +859,26 @@ export function createMcpHandler(env = process.env) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const { handle, close } = createMcpHandler();
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("line", async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let msg;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch (err) {
-      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } })}\n`);
-      return;
-    }
-    const res = await handle(msg);
-    if (res) process.stdout.write(`${JSON.stringify(res)}\n`);
-  });
-  rl.on("close", close);
+  if (process.argv.includes("--doctor")) {
+    const res = await runDoctor(process.env);
+    process.stdout.write(`${res.output}\n`);
+    process.exitCode = res.ok ? 0 : 1;
+  } else {
+    const { handle, close } = createMcpHandler();
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on("line", async (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch (err) {
+        process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } })}\n`);
+        return;
+      }
+      const res = await handle(msg);
+      if (res) process.stdout.write(`${JSON.stringify(res)}\n`);
+    });
+    rl.on("close", close);
+  }
 }

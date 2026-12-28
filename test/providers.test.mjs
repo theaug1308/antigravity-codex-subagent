@@ -267,3 +267,154 @@ rl.on("line", (line) => {
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("per-key cooldown uses 30s->60s->120s capped backoff, skips cooling slots, reports ETA, resets on success, and exposes secret-free pool health", async () => {
+  let clock = 1_000_000;
+  const router = new ProviderRouter(
+    {
+      defaultProvider: "pool",
+      fallbackOrder: ["pool"],
+      providers: {
+        pool: {
+          name: "KeyPool",
+          baseUrl: "https://pool.example.com/v1",
+          wireApi: "responses",
+          model: "gpt-pool",
+          keyEnv: "POOL_KEYS",
+        },
+      },
+    },
+    { POOL_KEYS: "secret_pool_one,secret_pool_two" },
+    { now: () => clock, random: () => 0.5, cooldownBaseMs: 30_000, cooldownMaxMs: 120_000, jitterRatio: 0.1 },
+  );
+
+  // 1st 429 on slot 0 -> 30s cooldown, rotates to slot 1 and succeeds
+  const r1 = await router.execute("pool", null, async ({ providerMeta }) => {
+    if (providerMeta.slotIdx === 0) throw new Error("429 Too Many Requests");
+    return { ok: true };
+  });
+  assert.equal(r1.providerMeta.slotIdx, 1);
+  assert.equal(router.getPoolHealth()[0].slots[0].cooldownRemainingMs, 30_000);
+  assert.equal(router.getPoolHealth()[0].slots[0].status, "cooldown");
+
+  // 2nd 429 on slot 1 -> all slots cooling, error includes earliest ETA (30s)
+  await assert.rejects(
+    () => router.execute("pool", null, async () => { throw new Error("429 Too Many Requests"); }),
+    /Earliest retry in 30s/,
+  );
+
+  // Calling while both slots are cooling skips provider completely (0 calls)
+  let called = 0;
+  await assert.rejects(
+    () => router.execute("pool", null, async () => { called += 1; return { ok: true }; }),
+    /Earliest retry in 30s/,
+  );
+  assert.equal(called, 0);
+
+  // Advance 30s: slot 0 expires, hits 2nd consecutive 429 -> 60s cooldown (slot 1 also expires -> hits 60s)
+  clock += 30_000;
+  await assert.rejects(
+    () => router.execute("pool", null, async () => { throw new Error("429 Too Many Requests"); }),
+    /Earliest retry in 60s/,
+  );
+  assert.equal(router.getPoolHealth()[0].slots[0].failures, 2);
+  assert.equal(router.getPoolHealth()[0].slots[0].cooldownRemainingMs, 60_000);
+
+  // Advance 60s: 3rd consecutive 429 -> 120s cap
+  clock += 60_000;
+  await assert.rejects(
+    () => router.execute("pool", null, async () => { throw new Error("429 Too Many Requests"); }),
+    /Earliest retry in 120s/,
+  );
+  assert.equal(router.getPoolHealth()[0].slots[0].cooldownRemainingMs, 120_000);
+
+  // Advance 120s: 4th consecutive 429 stays capped at 120s
+  clock += 120_000;
+  await assert.rejects(
+    () => router.execute("pool", null, async () => { throw new Error("429 Too Many Requests"); }),
+    /Earliest retry in 120s/,
+  );
+  assert.equal(router.getPoolHealth()[0].slots[0].cooldownRemainingMs, 120_000);
+
+  // Advance 120s: expired cooldown shows "recovering" until a request actually succeeds
+  clock += 120_000;
+  assert.equal(router.getPoolHealth()[0].slots[0].status, "recovering");
+  await router.execute("pool", null, async () => ({ ok: true }));
+  const health = router.getPoolHealth();
+  assert.equal(health[0].slots[0].failures, 0);
+  assert.equal(health[0].slots[0].status, "healthy");
+  const healthJson = JSON.stringify(health);
+  assert.ok(!healthJson.includes("secret_pool_one"));
+  assert.ok(!healthJson.includes("secret_pool_two"));
+});
+
+test("getPricing resolves model-specific overrides, returns null when unpriced, and rejects invalid rates", () => {
+  const router = new ProviderRouter(
+    {
+      providers: {
+        priced: {
+          baseUrl: "https://p.example.com/v1",
+          wireApi: "responses",
+          model: "default-m",
+          keyEnv: "PK",
+          pricing: {
+            inputPer1M: 2,
+            cachedInputPer1M: 0.5,
+            outputPer1M: 8,
+            models: {
+              "fast-m": { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.6 },
+            },
+          },
+        },
+        unpriced: {
+          baseUrl: "https://u.example.com/v1",
+          wireApi: "chat",
+          model: "free-ish",
+          keyEnv: "PK",
+        },
+      },
+    },
+    { PK: "secret_pricing_key" },
+  );
+
+  assert.deepEqual(router.getPricing("priced", "default-m"), { inputPer1M: 2, cachedInputPer1M: 0.5, outputPer1M: 8 });
+  assert.deepEqual(router.getPricing("priced", "fast-m"), { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.6 });
+  assert.equal(router.getPricing("unpriced", "free-ish"), null);
+
+  assert.throws(
+    () =>
+      new ProviderRouter(
+        {
+          providers: {
+            bad: {
+              baseUrl: "https://b.example.com/v1",
+              wireApi: "responses",
+              model: "m",
+              keyEnv: "PK",
+              pricing: { inputPer1M: -1, cachedInputPer1M: 0.1, outputPer1M: 2 },
+            },
+          },
+        },
+        { PK: "k" },
+      ),
+    /pricing/,
+  );
+  assert.throws(
+    () =>
+      new ProviderRouter(
+        {
+          providers: {
+            bad2: {
+              baseUrl: "https://b.example.com/v1",
+              wireApi: "responses",
+              model: "m",
+              keyEnv: "PK",
+              pricing: { inputPer1M: Number.NaN, cachedInputPer1M: 0.1, outputPer1M: 2 },
+            },
+          },
+        },
+        { PK: "k" },
+      ),
+    /pricing/,
+  );
+});

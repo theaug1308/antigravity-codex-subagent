@@ -1,4 +1,4 @@
-// Role -> effort mapping and JSONL token cost ledger with <55% cache-hit warning.
+// Role -> effort mapping and JSONL token cost ledger with baseline-aware cache diagnostics.
 
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -17,6 +17,31 @@ function toSafeTokenInt(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
   return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(n));
+}
+
+function normalizePricing(pricing) {
+  if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) return null;
+  const { inputPer1M, cachedInputPer1M, outputPer1M } = pricing;
+  if (
+    !Number.isFinite(inputPer1M) || inputPer1M < 0 ||
+    !Number.isFinite(cachedInputPer1M) || cachedInputPer1M < 0 ||
+    !Number.isFinite(outputPer1M) || outputPer1M < 0
+  ) {
+    return null;
+  }
+  return { inputPer1M, cachedInputPer1M, outputPer1M };
+}
+
+function round6(n) {
+  return Number(n.toFixed(6));
+}
+
+export function resolveCacheWarnThreshold(env = process.env) {
+  const raw = env.CODEX_CACHE_WARN_THRESHOLD;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return CACHE_HIT_WARN_THRESHOLD;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 1) return CACHE_HIT_WARN_THRESHOLD;
+  return n;
 }
 
 export function resolveRoleEffort(role, explicitEffort, fallbackEffort) {
@@ -38,13 +63,42 @@ export function resolveLedgerPath(env = process.env) {
   return join(homedir(), ".gemini", "antigravity", "codex-cost-ledger.jsonl");
 }
 
-export function buildUsageRecord({ provider, model, role, effort, tokenUsage }) {
-  const inputTokens = toSafeTokenInt(tokenUsage?.inputTokens);
-  const cachedInputTokens = Math.min(inputTokens, toSafeTokenInt(tokenUsage?.cachedInputTokens));
+export function buildUsageRecord({
+  provider,
+  model,
+  role,
+  effort,
+  tokenUsage,
+  pricing = null,
+  isBaseline = false,
+  cacheWarnThreshold = CACHE_HIT_WARN_THRESHOLD,
+  cacheHint = null,
+}) {
+  const isPlain = tokenUsage != null && typeof tokenUsage === "object" && !Array.isArray(tokenUsage);
+  const hasInput = isPlain && tokenUsage.inputTokens !== undefined && tokenUsage.inputTokens !== null && Number.isFinite(Number(tokenUsage.inputTokens));
+  const hasCached = isPlain && tokenUsage.cachedInputTokens !== undefined && tokenUsage.cachedInputTokens !== null && Number.isFinite(Number(tokenUsage.cachedInputTokens));
+  const hasTelemetry = hasInput;
+  const inputTokens = hasTelemetry ? toSafeTokenInt(tokenUsage.inputTokens) : 0;
+  const cachedInputTokens = hasTelemetry && hasCached ? Math.min(inputTokens, toSafeTokenInt(tokenUsage.cachedInputTokens)) : 0;
   const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
-  const outputTokens = toSafeTokenInt(tokenUsage?.outputTokens);
-  const cacheHitRate = inputTokens > 0 ? cachedInputTokens / inputTokens : null;
-  const lowCacheWarning = cacheHitRate !== null && cacheHitRate < CACHE_HIT_WARN_THRESHOLD;
+  const outputTokens = isPlain ? toSafeTokenInt(tokenUsage.outputTokens) : 0;
+  const cacheHitRate = hasTelemetry && hasCached && inputTokens > 0 ? cachedInputTokens / inputTokens : null;
+
+  const threshold =
+    Number.isFinite(cacheWarnThreshold) && cacheWarnThreshold >= 0 && cacheWarnThreshold <= 1
+      ? cacheWarnThreshold
+      : CACHE_HIT_WARN_THRESHOLD;
+  const lowCacheWarning = !isBaseline && cacheHitRate !== null && cacheHitRate < threshold;
+
+  const pricingSnapshot = normalizePricing(pricing);
+  const estimatedCost =
+    pricingSnapshot && hasTelemetry
+      ? (uncachedInputTokens * pricingSnapshot.inputPer1M + cachedInputTokens * pricingSnapshot.cachedInputPer1M + outputTokens * pricingSnapshot.outputPer1M) / 1_000_000
+      : null;
+  const estimatedSavings =
+    pricingSnapshot && hasTelemetry && hasCached
+      ? (cachedInputTokens * Math.max(0, pricingSnapshot.inputPer1M - pricingSnapshot.cachedInputPer1M)) / 1_000_000
+      : null;
 
   return {
     timestamp: new Date().toISOString(),
@@ -57,18 +111,31 @@ export function buildUsageRecord({ provider, model, role, effort, tokenUsage }) 
     uncachedInputTokens,
     outputTokens,
     cacheHitRate: cacheHitRate === null ? null : Number(cacheHitRate.toFixed(4)),
+    isBaseline: Boolean(isBaseline),
+    cacheWarnThreshold: threshold,
+    cacheHint: cacheHint || null,
     lowCacheWarning,
+    pricingSnapshot,
+    estimatedCost,
+    estimatedSavings,
   };
 }
 
 export function formatUsageLines(record) {
-  const pct = record.cacheHitRate === null ? "n/a" : `${(record.cacheHitRate * 100).toFixed(1)}%`;
+  const pct = record.cacheHitRate === null ? "N/A" : `${(record.cacheHitRate * 100).toFixed(1)}%`;
+  const baselineTag = record.isBaseline ? " (baseline)" : "";
+  const costTag =
+    record.estimatedCost !== null
+      ? ` est_cost=$${record.estimatedCost.toFixed(4)}${record.estimatedSavings > 0 ? ` saved=$${record.estimatedSavings.toFixed(4)}` : ""}`
+      : "";
   const lines = [
-    `[Usage] provider=${record.provider} model=${record.model}${record.role ? ` role=${record.role}` : ""} effort=${record.effort} input=${record.inputTokens} (cached=${record.cachedInputTokens}, uncached=${record.uncachedInputTokens}, cache_hit=${pct}) output=${record.outputTokens}`,
+    `[Usage] provider=${record.provider} model=${record.model}${record.role ? ` role=${record.role}` : ""} effort=${record.effort} input=${record.inputTokens} (cached=${record.cachedInputTokens}, uncached=${record.uncachedInputTokens}, cache_hit=${pct})${baselineTag} output=${record.outputTokens}${costTag}`,
   ];
   if (record.lowCacheWarning) {
+    const thrPct = `${((record.cacheWarnThreshold ?? CACHE_HIT_WARN_THRESHOLD) * 100).toFixed(0)}%`;
+    const hint = record.cacheHint ? ` Hint: ${record.cacheHint}.` : "";
     lines.push(
-      `[Cache Warning] Cache hit rate dropped to ${pct} (< 55%) — cached=${record.cachedInputTokens}, uncached=${record.uncachedInputTokens}, output=${record.outputTokens} (provider=${record.provider}, model=${record.model}, effort=${record.effort}).`,
+      `[Cache Warning] Cache hit rate dropped to ${pct} (< ${thrPct}) — cached=${record.cachedInputTokens}, uncached=${record.uncachedInputTokens}, output=${record.outputTokens} (provider=${record.provider}, model=${record.model}, effort=${record.effort}).${hint}`,
     );
   }
   return lines;
@@ -83,59 +150,137 @@ export async function appendLedgerRecord(record, env = process.env) {
   return filePath;
 }
 
-export async function summarizeLedger(limit = 20, env = process.env) {
-  const filePath = resolveLedgerPath(env);
-  if (!filePath) return "Cost ledger is disabled (CODEX_LEDGER_FILE=off).";
-
-  let raw;
-  try {
-    raw = await readFile(filePath, "utf8");
-  } catch (err) {
-    if (err.code === "ENOENT") return `No ledger entries yet (${filePath}).`;
-    throw err;
+function formatPoolHealthLines(poolHealth) {
+  if (!Array.isArray(poolHealth) || !poolHealth.length) return [];
+  const lines = ["Key pool health:"];
+  for (const p of poolHealth) {
+    const slotText = p.slots.length
+      ? p.slots
+          .map((s) => {
+            const cd = s.cooldownRemainingMs > 0 ? ` ${Math.ceil(s.cooldownRemainingMs / 1000)}s` : "";
+            return `${s.label}:${s.status}${cd}`;
+          })
+          .join(", ")
+      : "no key set";
+    lines.push(`- ${p.id} (${p.model}, ${p.wireApi}): ${slotText}`);
   }
+  return lines;
+}
 
-  const rows = raw
-    .split(/\r?\n/)
-    .filter((l) => l.trim())
-    .map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
+export async function summarizeLedger(limit = 20, env = process.env, options = {}) {
+  const format = options.format === "json" ? "json" : "text";
+  const poolHealth = Array.isArray(options.poolHealth) ? options.poolHealth : null;
+  const filePath = resolveLedgerPath(env);
 
-  if (!rows.length) return `No ledger entries yet (${filePath}).`;
+  let rows = [];
+  let disabled = false;
+  if (!filePath) {
+    disabled = true;
+  } else {
+    try {
+      const raw = await readFile(filePath, "utf8");
+      rows = raw
+        .split(/\r?\n/)
+        .filter((l) => l.trim())
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+    }
+  }
 
   const totals = rows.reduce(
     (acc, r) => {
-      acc.input += toSafeTokenInt(r.inputTokens);
-      acc.cached += toSafeTokenInt(r.cachedInputTokens);
-      acc.uncached += toSafeTokenInt(r.uncachedInputTokens);
-      acc.output += toSafeTokenInt(r.outputTokens);
-      if (r.lowCacheWarning) acc.warnings += 1;
+      acc.runs += 1;
+      acc.inputTokens += toSafeTokenInt(r.inputTokens);
+      acc.cachedInputTokens += toSafeTokenInt(r.cachedInputTokens);
+      acc.uncachedInputTokens += toSafeTokenInt(r.uncachedInputTokens);
+      acc.outputTokens += toSafeTokenInt(r.outputTokens);
+      if (r.lowCacheWarning) acc.lowCacheWarnings += 1;
+      if (typeof r.estimatedCost === "number" && Number.isFinite(r.estimatedCost)) {
+        acc.pricedRuns += 1;
+        acc.totalEstimatedCost += r.estimatedCost;
+        if (typeof r.estimatedSavings === "number" && Number.isFinite(r.estimatedSavings)) {
+          acc.totalEstimatedSavings += r.estimatedSavings;
+        }
+      } else {
+        acc.unpricedRuns += 1;
+      }
       return acc;
     },
-    { input: 0, cached: 0, uncached: 0, output: 0, warnings: 0 },
+    {
+      runs: 0,
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      uncachedInputTokens: 0,
+      outputTokens: 0,
+      lowCacheWarnings: 0,
+      pricedRuns: 0,
+      unpricedRuns: 0,
+      totalEstimatedCost: 0,
+      totalEstimatedSavings: 0,
+    },
   );
 
-  const avgHit = totals.input > 0 ? `${((totals.cached / totals.input) * 100).toFixed(1)}%` : "n/a";
+  const avgCacheHitRate =
+    totals.inputTokens > 0 ? Number((totals.cachedInputTokens / totals.inputTokens).toFixed(4)) : null;
+  const totalCostOut = totals.pricedRuns > 0 ? round6(totals.totalEstimatedCost) : null;
+  const totalSavingsOut = totals.pricedRuns > 0 ? round6(totals.totalEstimatedSavings) : null;
+
   const parsedLimit = typeof limit === "number" && Number.isFinite(limit) ? Math.floor(limit) : 20;
   const count = parsedLimit === 0 ? 0 : Math.max(1, Math.min(100, parsedLimit));
   const recent = count === 0 ? [] : rows.slice(-count);
+
+  if (format === "json") {
+    return JSON.stringify(
+      {
+        ledgerPath: filePath,
+        disabled,
+        totals: {
+          ...totals,
+          avgCacheHitRate,
+          totalEstimatedCost: totalCostOut,
+          totalEstimatedSavings: totalSavingsOut,
+        },
+        poolHealth,
+        recent,
+      },
+      null,
+      2,
+    );
+  }
+
+  const poolLines = formatPoolHealthLines(poolHealth);
+  if (disabled) {
+    return ["Cost ledger is disabled (CODEX_LEDGER_FILE=off).", ...poolLines].join("\n");
+  }
+  if (!rows.length) {
+    return [`No ledger entries yet (${filePath}).`, ...poolLines].join("\n");
+  }
+
+  const avgHit = avgCacheHitRate !== null ? `${(avgCacheHitRate * 100).toFixed(1)}%` : "N/A";
+  const costSummary =
+    totalCostOut !== null
+      ? ` | est_cost=$${totalCostOut.toFixed(4)} (saved=$${totalSavingsOut.toFixed(4)}, priced=${totals.pricedRuns}, unpriced=${totals.unpricedRuns})`
+      : "";
   const recentLines = recent.map((r) => {
-    const pct = r.cacheHitRate === null ? "n/a" : `${(r.cacheHitRate * 100).toFixed(1)}%`;
-    return `- ${r.timestamp} | ${r.provider}/${r.model} | role=${r.role ?? "-"} effort=${r.effort} | in=${toSafeTokenInt(r.inputTokens)} (cached=${toSafeTokenInt(r.cachedInputTokens)}, uncached=${toSafeTokenInt(r.uncachedInputTokens)}, hit=${pct}) out=${toSafeTokenInt(r.outputTokens)}${r.lowCacheWarning ? " [LOW CACHE]" : ""}`;
+    const pct = r.cacheHitRate === null || r.cacheHitRate === undefined ? "N/A" : `${(r.cacheHitRate * 100).toFixed(1)}%`;
+    const costBit = typeof r.estimatedCost === "number" && Number.isFinite(r.estimatedCost) ? ` cost=$${r.estimatedCost.toFixed(4)}` : "";
+    const tag = r.isBaseline ? " [BASELINE]" : r.lowCacheWarning ? " [LOW CACHE]" : "";
+    return `- ${r.timestamp} | ${r.provider}/${r.model} | role=${r.role ?? "-"} effort=${r.effort} | in=${toSafeTokenInt(r.inputTokens)} (cached=${toSafeTokenInt(r.cachedInputTokens)}, uncached=${toSafeTokenInt(r.uncachedInputTokens)}, hit=${pct}) out=${toSafeTokenInt(r.outputTokens)}${costBit}${tag}`;
   });
 
   const out = [
     `Ledger: ${filePath}`,
-    `Total runs: ${rows.length} | input=${totals.input} (cached=${totals.cached}, uncached=${totals.uncached}, avg_cache_hit=${avgHit}) | output=${totals.output} | low_cache_warnings=${totals.warnings}`,
+    `Total runs: ${totals.runs} | input=${totals.inputTokens} (cached=${totals.cachedInputTokens}, uncached=${totals.uncachedInputTokens}, avg_cache_hit=${avgHit}) | output=${totals.outputTokens} | low_cache_warnings=${totals.lowCacheWarnings}${costSummary}`,
   ];
-  if (recent.length) {
-    out.push("", `Recent ${recent.length} run(s):`, ...recentLines);
-  }
+  if (poolLines.length) out.push("", ...poolLines);
+  if (recent.length) out.push("", `Recent ${recent.length} run(s):`, ...recentLines);
   return out.join("\n");
 }

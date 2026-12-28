@@ -1,32 +1,32 @@
 # antigravity-codex-subagent
 
+Three tools. Zero dependencies. Rate-limit-aware Codex execution with transparent cache and cost tracking.
+
 [![CI](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-20%2B-339933)](package.json)
-
-An **Antigravity Plugin & zero-dependency MCP bridge** over the official `codex app-server --stdio` JSON-RPC protocol. It lets any Antigravity model (Gemini Neon, Carbon, Helium, Claude — *without* switching to built-in Orchestrator mode) delegate subagent tasks and code reviews to **third-party models on any OpenAI-compatible provider**.
 
 <p align="center">
   <img src="assets/demo.gif" alt="Demo: Gemini orchestrating a fixer subagent, running npm test, and reviewing the diff with codex_review" width="900">
 </p>
 
-*Recorded output replay from a real bug-fix run against an OpenAI-compatible provider (personal paths and provider endpoint redacted).*
+*Recorded output replay from a real bug-fix run against an OpenAI-compatible provider (checkout location and provider endpoint redacted).*
 
 ## Why this exists
 
-Most Codex MCP bridges only work with official Codex login and single-shot `codex exec` calls. `antigravity-codex-subagent` targets developers who want to bring **any OpenAI-compatible provider** (official APIs or third-party endpoints supporting `responses` or `chat` wire formats) into Antigravity while keeping their native Antigravity models intact.
+Delegate tasks and reviews from your existing Antigravity model through the official `codex app-server --stdio` protocol. Use your Codex configuration or configure an OpenAI-compatible provider. Reuse `thread_id` across follow-ups and inspect token usage, cache hits, and estimated costs in the JSONL ledger.
 
-| Capability | Typical `codex exec` / login-only bridges | `antigravity-codex-subagent` |
-| --- | --- | --- |
-| Third-party OpenAI-compatible providers (`responses` / `chat`) | Official login only or manual `config.toml` edits | Per-provider profiles (`providers.json`), switch in one field |
-| Transport | Spawns `codex exec` per call (no multi-turn) | Persistent official `codex app-server --stdio` with `thread_id` |
-| Key rotation & fallback | Fails immediately on 429 / 503 | Automatic 429 key rotation & 503/timeout fallback with explicit `[Routing Notice]` |
-| Reasoning effort | Manual flag every call | Role-based (`fixer` / `verify` / `reviewer` / `architect`) |
-| Token & cache visibility | None | JSONL cost ledger + `< 55%` cache-hit warning |
-| Antigravity Orchestration | Manual prompting | Always-on plugin rule (`rules/AGENTS.md`) + `codex-orchestrator` skill |
-| Runtime dependencies | Often heavy SDKs | **Zero** (pure Node.js 20+ stdlib) |
+Multi-key rotation provides **rate-limit-aware failover for authorized key pools**. Providers may enforce shared quotas across keys or projects. Routing changes surface as `[Routing Notice]` messages.
 
-> **Protocol & Terms Notice:** This bridge communicates strictly through the official `codex app-server --stdio` binary installed on your machine. It does **not** spoof `User-Agent` headers or bypass provider restrictions. You are responsible for managing your own API keys and complying with the terms of service of any provider you configure.
+```mermaid
+flowchart LR
+    Lead["Lead Model"] --> Bridge["MCP Bridge (3 tools)"]
+    Bridge --> Pool["Key Pool (cooldown / 429 rotation)"]
+    Pool -->|when fallback is needed| Fallback["Fallback Provider"]
+    Pool -->|selected key| Server["codex app-server --stdio"]
+    Fallback --> Server
+    Server --> Ledger["JSONL Cost Ledger"]
+```
 
 ## 30-Second Install
 
@@ -121,12 +121,31 @@ The primary Antigravity model only needs to specify a `role` on `codex_exec`:
 
 Every completed turn appends a secret-free JSONL entry (timestamp, provider, model, role, effort, cached/uncached input tokens, output tokens, cache hit rate) to `CODEX_LEDGER_FILE` (default: `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl`).
 
-- Whenever `cachedInputTokens / inputTokens < 55%`, the response includes an explicit `[Cache Warning]`.
-- Call `codex_ledger` anytime to inspect aggregate usage and recent runs.
+## v0.2.0 features
+
+### Per-key cooldown
+
+A key that returns HTTP 429 enters cooldown. The router skips it automatically and uses capped exponential backoff with jitter (30s -> 60s -> 120s base delays). If all available keys are cooling down, the error gives the earliest retry ETA.
+
+### Model-aware pricing
+
+Provider profiles can set optional `pricing` rates per million tokens with `inputPer1M`, `cachedInputPer1M`, and `outputPer1M`. Rates in `pricing.models` override the provider defaults for a matching model. The ledger records token usage and an unknown cost for unpriced calls, reserving `$0` for priced calls with a zero total.
+
+### Cache diagnostics
+
+Set `CODEX_CACHE_WARN_THRESHOLD` to tune the cache-hit threshold (default `0.55`). The first observation is labeled `baseline`. Subsequent observations below the threshold can surface a `[Cache Warning]`.
+
+### Ledger and key-pool health
+
+Call `codex_ledger` for aggregate usage, recent runs, and key-pool health. Pass `format: "json"` for machine-readable output.
+
+### Offline diagnostics
+
+Run `node src/server.mjs --doctor` to check the configuration offline. It reports environment variables strictly as `set` or `missing`.
 
 ## Demo: Gemini Orchestrating a Subagent Bug Fix
 
-Below is a **real captured run** (personal paths redacted to `/repo/demo-auth-app`; run against an OpenAI-compatible provider via `codex app-server --stdio`):
+Below is a **real captured run** (checkout location redacted; run against an OpenAI-compatible provider via `codex app-server --stdio`):
 
 > **User:** *"Fix the `TypeError` in `src/auth.js` when the Authorization header is missing, run tests, and review the diff."*
 
@@ -134,7 +153,7 @@ Below is a **real captured run** (personal paths redacted to `/repo/demo-auth-ap
    ```text
    ✖ parseBearerToken returns null when header is missing (0.17ms)
      TypeError: Cannot read properties of undefined (reading 'trim')
-         at parseBearerToken (/repo/demo-auth-app/src/auth.js:2:24)
+         at parseBearerToken (src/auth.js:2:24)
    tests 3 | pass 2 | fail 1 | duration 56.4ms | exit code 1
    ```
 2. **Gemini (Lead) delegates the patch to a `fixer` subagent (`effort: "medium"`):**
@@ -144,7 +163,7 @@ Below is a **real captured run** (personal paths redacted to `/repo/demo-auth-ap
      "arguments": {
        "role": "fixer",
        "sandbox": "workspace-write",
-       "cwd": "/repo/demo-auth-app",
+       "cwd": "<demo checkout>",
        "prompt": "Fix the bug in src/auth.js: parseBearerToken(header) throws TypeError when header is missing/null/non-string. Return null unless typeof header === \"string\". Edit only src/auth.js directly and report concisely what you changed."
      }
    }
@@ -174,7 +193,7 @@ Below is a **real captured run** (personal paths redacted to `/repo/demo-auth-ap
 4. **Gemini (Lead) runs independent diff review via `codex_review` (`mode: "diff"`, `effort: "xhigh"`):**
    **Actual output (`16s`):**
    ```text
-   No actionable findings in the supplied diff. The new guard returns `null` for non-string headers, preventing `.trim()` from throwing on missing or malformed input. String headers follow the existing parsing logic. [src/auth.js:2](/repo/demo-auth-app/src/auth.js:2)
+   No actionable findings in the supplied diff. The new guard returns `null` for non-string headers, preventing `.trim()` from throwing on missing or malformed input. String headers follow the existing parsing logic. src/auth.js:2
 
    [Usage] provider=<openai-compatible> role=reviewer effort=xhigh input=12695 (cached=1305, uncached=11390, cache_hit=10.3%) output=546
    [Cache Warning] Cache hit rate dropped to 10.3% (< 55%) — cached=1305, uncached=11390, output=546 (provider=<openai-compatible>, effort=xhigh).

@@ -39,6 +39,31 @@ export function classifyError(errOrMessage = "") {
   return "fatal";
 }
 
+function parsePricing(id, pricing) {
+  if (pricing === undefined) return null;
+  const fields = ["inputPer1M", "cachedInputPer1M", "outputPer1M"];
+  const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
+  const invalid = new Error(`Provider "${id}" requires pricing with finite non-negative rates.`);
+  function rates(value) {
+    if (!isObject(value) || fields.some((key) => !Number.isFinite(value[key]) || value[key] < 0)) throw invalid;
+    return Object.fromEntries(fields.map((key) => [key, value[key]]));
+  }
+  if (!isObject(pricing)) throw invalid;
+  const defaults = fields.some((key) => key in pricing) ? rates(pricing) : null;
+  const models = new Map();
+  if ("models" in pricing) {
+    if (!isObject(pricing.models)) throw invalid;
+    for (const [model, value] of Object.entries(pricing.models)) {
+      if (!model.trim()) throw invalid;
+      models.set(model, rates(value));
+    }
+  }
+  if (!defaults && !models.size) throw invalid;
+  return { defaults, models };
+}
+
+const healthySlot = { failures: 0, cooldownUntil: 0, cooldownGen: 0, lastErrorKind: null, lastStatus: "healthy" };
+
 function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
   if (!raw || typeof raw !== "object") throw new Error(`Provider "${id}" must be an object.`);
   if (!/^[A-Za-z0-9_-]+$/.test(id)) {
@@ -96,15 +121,21 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
       slots.push({
         label: `#${slots.length + 1} (${envName}${suffix})`,
         codexEnvKey: syntheticEnv,
+        ...healthySlot,
       });
     });
   }
 
-  return { id, name, baseUrl, wireApi, reviewMode, model, envNames, slots };
+  return { id, name, baseUrl, wireApi, reviewMode, model, envNames, slots, pricing: parsePricing(id, raw.pricing) };
 }
 
 export class ProviderRouter {
-  constructor(rawConfig, env = process.env) {
+  constructor(rawConfig, env = process.env, options = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? (() => Math.random());
+    this.cooldownBaseMs = options.cooldownBaseMs ?? 30_000;
+    this.cooldownMaxMs = options.cooldownMaxMs ?? 120_000;
+    this.jitterRatio = options.jitterRatio ?? 0.1;
     this.childEnv = { ...env };
     this.secrets = new Set();
     this.providers = new Map();
@@ -179,6 +210,26 @@ export class ProviderRouter {
       }
     }
     return out;
+  }
+
+  getPricing(providerId, model) {
+    const provider = this.providers.get(providerId);
+    const pricing = provider?.pricing;
+    if (!pricing) return null;
+    const rates = pricing.models.get(model ?? provider.model) ?? pricing.defaults;
+    return rates ? { ...rates } : null;
+  }
+
+  getPoolHealth() {
+    const now = this.now();
+    return Array.from(this.providers.values(), ({ id, name, model, wireApi, reviewMode, slots }) => ({
+      id, name, model, wireApi, reviewMode, activeSlotIdx: this.getActiveSlotIdx(id),
+      slots: slots.map(({ label, failures, cooldownUntil, lastErrorKind, lastStatus }) => ({
+        label, failures, lastErrorKind,
+        status: lastStatus === "cooldown" && cooldownUntil <= now ? "recovering" : lastStatus,
+        cooldownRemainingMs: Math.max(0, cooldownUntil - now),
+      })),
+    }));
   }
 
   getActiveSlotIdx(providerId) {
@@ -277,10 +328,14 @@ export class ProviderRouter {
       }
 
       const startSlot = this.activeKeyIdx.get(provider.id) % provider.slots.length;
+      let triedAnySlot = false;
       for (let offset = 0; offset < provider.slots.length; offset++) {
         const slotIdx = (startSlot + offset) % provider.slots.length;
         const slot = provider.slots[slotIdx];
+        if (slot.cooldownUntil > this.now()) continue;
+        triedAnySlot = true;
         const epochAtStart = this.keyEpoch.get(provider.id);
+        const cooldownGenAtStart = slot.cooldownGen;
         const rotated = attemptCount > 0;
         attemptCount++;
 
@@ -298,6 +353,13 @@ export class ProviderRouter {
 
         try {
           const result = await runAttempt({ threadOverride, providerMeta, rotated });
+          // Guard against a stale concurrent success clearing a newer 429 cooldown (M1).
+          if (slot.cooldownGen === cooldownGenAtStart) {
+            slot.failures = 0;
+            slot.cooldownUntil = 0;
+            slot.lastErrorKind = null;
+            slot.lastStatus = "healthy";
+          }
           // Only update activeKeyIdx if no concurrent request rotated it while we were in flight.
           if (this.keyEpoch.get(provider.id) === epochAtStart && this.activeKeyIdx.get(provider.id) !== slotIdx) {
             this.activeKeyIdx.set(provider.id, slotIdx);
@@ -312,6 +374,19 @@ export class ProviderRouter {
             statusCode: rawErr?.statusCode ?? rawErr?.status ?? rawErr?.httpStatusCode,
           });
           failures.push(`${provider.name} ${slot.label}: ${safeMsg}`);
+          slot.lastErrorKind = kind;
+          slot.lastStatus = "error";
+          if (kind === "rate_limit") {
+            slot.failures++;
+            slot.cooldownGen++;
+            slot.lastStatus = "cooldown";
+            const retry = rawErr?.retryAfterMs;
+            const base = Math.min(this.cooldownMaxMs, this.cooldownBaseMs * 2 ** (slot.failures - 1));
+            const delay = Number.isFinite(retry) && retry > 0
+              ? Math.min(300_000, retry)
+              : Math.min(this.cooldownMaxMs, Math.max(0, base * (1 + (this.random() * 2 - 1) * this.jitterRatio)));
+            slot.cooldownUntil = Math.max(slot.cooldownUntil, this.now() + delay);
+          }
 
           // Do not automatically replay a turn with an ambiguous execution outcome (e.g., workspace-write timeout).
           if (rawErr?.ambiguous && !allowAmbiguousFallback) {
@@ -321,16 +396,20 @@ export class ProviderRouter {
           }
 
           if (kind === "rate_limit") {
-            const hasMoreKeys = offset < provider.slots.length - 1;
-            if (hasMoreKeys) {
+            while (offset + 1 < provider.slots.length) {
               const nextSlotIdx = (startSlot + offset + 1) % provider.slots.length;
+              if (provider.slots[nextSlotIdx].cooldownUntil > this.now()) {
+                offset++;
+                continue;
+              }
               this.activeKeyIdx.set(provider.id, nextSlotIdx);
               this.keyEpoch.set(provider.id, (this.keyEpoch.get(provider.id) || 0) + 1);
               notices.push(
                 `[Routing Notice] Provider "${provider.name}" key ${slot.label} hit 429 rate limit -> rotated to key ${provider.slots[nextSlotIdx].label}.`,
               );
-              continue;
+              break;
             }
+            if (offset + 1 < provider.slots.length) continue;
             const nextProv = candidates.slice(pIdx + 1).find((c) => c.slots.length > 0);
             if (nextProv) {
               notices.push(
@@ -353,8 +432,24 @@ export class ProviderRouter {
           throw new Error(safeMsg);
         }
       }
+      if (!triedAnySlot) {
+        const remaining = Math.min(...provider.slots.map((slot) => slot.cooldownUntil)) - this.now();
+        if (remaining > 0) {
+          const etaSec = Math.ceil(remaining / 1000);
+          failures.push(`${provider.name}: all ${provider.slots.length} key(s) cooling down (retry in ${etaSec}s).`);
+          notices.push(`[Routing Notice] Provider "${provider.name}" has all keys cooling down. Retry in ${etaSec}s.`);
+        }
+      }
     }
 
+    const now = this.now();
+    let earliest = Infinity;
+    for (const { slots } of candidates) {
+      for (const { cooldownUntil } of slots) {
+        if (cooldownUntil > now) earliest = Math.min(earliest, cooldownUntil);
+      }
+    }
+    if (earliest < Infinity) failures.push(`Earliest retry in ${Math.ceil((earliest - now) / 1000)}s.`);
     throw new Error(
       this.redact(`All configured providers/keys failed:\n- ${failures.join("\n- ")}`),
     );
