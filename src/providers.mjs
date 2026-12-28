@@ -183,7 +183,11 @@ export class ProviderRouter {
       return new ProviderRouter(JSON.parse(env.CODEX_PROVIDERS_JSON), env);
     }
     if (env.CODEX_PROVIDERS_FILE && env.CODEX_PROVIDERS_FILE.trim()) {
-      const explicitFile = resolve(env.CODEX_PROVIDERS_FILE.trim());
+      const rawFile = env.CODEX_PROVIDERS_FILE.trim();
+      if (rawFile === "off" || rawFile === "none" || rawFile === "false") {
+        return new ProviderRouter(null, env);
+      }
+      const explicitFile = resolve(rawFile);
       if (!existsSync(explicitFile)) {
         throw new Error(`CODEX_PROVIDERS_FILE does not exist: ${explicitFile}`);
       }

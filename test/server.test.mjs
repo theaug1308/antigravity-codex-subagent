@@ -96,7 +96,7 @@ rl.on("line", (line) => {
   await writeFile(mockPath, mockAppServer, "utf8");
 
   const child = spawn(process.execPath, [SERVER_PATH], {
-    env: { ...process.env, CODEX_NODE_SCRIPT: mockPath, CODEX_LEDGER_FILE: "off" },
+    env: { ...process.env, CODEX_NODE_SCRIPT: mockPath, CODEX_LEDGER_FILE: "off", CODEX_PROVIDERS_FILE: "off" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const rl = createInterface({ input: child.stdout });
@@ -234,6 +234,7 @@ rl.on("line", (line) => {
     ...process.env,
     CODEX_NODE_SCRIPT: mockPath,
     CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_FILE: "off",
     CODEX_REVIEW_MODE: "diff",
   });
 
