@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // antigravity-codex-subagent: zero-dep MCP stdio <-> `codex app-server --stdio` bridge.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
 import {
   appendLedgerRecord,
@@ -17,13 +18,17 @@ import {
 } from "./ledger.mjs";
 import { ProviderRouter } from "./providers.mjs";
 
+const execFileAsync = promisify(execFile);
+
 const SERVER_NAME = "antigravity-codex-subagent";
-const SERVER_VERSION = "2.0.0";
+const SERVER_VERSION = "2.1.0";
 const SANDBOXES = new Set(["read-only", "workspace-write"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ROLES = Object.keys(ROLE_EFFORT);
 const MIN_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 600_000;
+const MAX_THREAD_META = 500;
+const MAX_DIFF_BYTES = 200_000;
 
 export function clampTimeout(ms, fallback = 180_000) {
   return typeof ms === "number" && Number.isFinite(ms)
@@ -69,7 +74,7 @@ export const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Run an independent code review (`review/start`) via `codex app-server` on a Git repository's uncommitted changes, branch diff, or commit. Defaults to role `reviewer` (`xhigh` effort).",
+      "Run an independent code review via `codex app-server` on a Git repository's uncommitted changes, branch diff, or commit. Defaults to role `reviewer` (`xhigh` effort). Uses `review/start` in `native` mode (default), or sends `git diff`/`git show` via `turn/start` in `diff` mode for providers that restrict `review/start`.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -77,6 +82,11 @@ export const TOOLS = [
       properties: {
         cwd: { type: "string", description: "Path to the Git repository." },
         provider: { type: "string", description: "Optional provider profile ID from providers.json." },
+        mode: {
+          type: "string",
+          enum: ["native", "diff"],
+          description: "Review transport: `native` (`review/start`, default) or `diff` (`git diff`/`git show` via `turn/start`).",
+        },
         prompt: { type: "string", description: "Custom review instructions." },
         uncommitted: { type: "boolean", description: "Review staged, unstaged, and untracked changes (default true)." },
         base: { type: "string", description: "Review diff against this base branch (mutually exclusive with `commit`)." },
@@ -94,7 +104,7 @@ export const TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        limit: { type: "number", description: "Number of recent runs to list (default 20, max 100)." },
+        limit: { type: "number", description: "Number of recent runs to list (default 20, max 100, 0 for totals only)." },
       },
     },
   },
@@ -131,6 +141,14 @@ export function validateExecArgs(args = {}, env = process.env) {
   };
 }
 
+function validateGitRef(value, label) {
+  const ref = String(value).trim();
+  if (!ref || ref.startsWith("-")) {
+    throw new Error(`Invalid ${label} "${ref}".`);
+  }
+  return ref;
+}
+
 export function validateReviewArgs(args = {}, env = process.env) {
   const cwd = resolveDir(args?.cwd, true);
   if (args.base && args.commit) {
@@ -138,17 +156,21 @@ export function validateReviewArgs(args = {}, env = process.env) {
   }
   let target;
   if (args.base) {
-    target = { type: "baseBranch", branch: String(args.base) };
+    target = { type: "baseBranch", branch: validateGitRef(args.base, "base") };
   } else if (args.commit) {
-    target = { type: "commit", sha: String(args.commit) };
+    target = { type: "commit", sha: validateGitRef(args.commit, "commit") };
   } else if (typeof args.prompt === "string" && args.prompt.trim() && args.uncommitted === false) {
     target = { type: "custom", instructions: args.prompt.trim() };
   } else {
     target = { type: "uncommittedChanges" };
   }
+  if (args.mode !== undefined && args.mode !== "native" && args.mode !== "diff") {
+    throw new Error(`Invalid mode "${args.mode}". Allowed: native, diff.`);
+  }
   const defaultTimeout = clampTimeout(Number(env.CODEX_TIMEOUT_MS) || 180_000);
   return {
     cwd,
+    mode: args.mode ?? null,
     role: "reviewer",
     effort: ROLE_EFFORT.reviewer,
     provider: typeof args.provider === "string" && args.provider.trim() ? args.provider.trim() : null,
@@ -160,6 +182,43 @@ export function validateReviewArgs(args = {}, env = process.env) {
     model: typeof args.model === "string" && args.model.trim() ? args.model.trim() : null,
     timeoutMs: clampTimeout(args.timeout_ms, defaultTimeout),
   };
+}
+
+async function collectGitReviewPrompt(cwd, target, extraPrompt) {
+  const runGit = (gitArgs) =>
+    execFileAsync("git", gitArgs, { cwd, maxBuffer: 10 * 1024 * 1024, windowsHide: true });
+
+  let diffText = "";
+  let label = "";
+  if (target.type === "commit") {
+    label = `commit ${target.sha}`;
+    const { stdout } = await runGit(["show", "--no-color", target.sha]);
+    diffText = stdout;
+  } else if (target.type === "baseBranch") {
+    label = `branch diff against ${target.branch}`;
+    const { stdout } = await runGit(["diff", "--no-color", `${target.branch}...HEAD`]);
+    diffText = stdout;
+  } else if (target.type === "custom") {
+    return `${target.instructions}\n\nDo not modify any files.`;
+  } else {
+    label = "uncommitted changes";
+    const diffRes = await runGit(["diff", "--no-color", "HEAD"]).catch(() => runGit(["diff", "--no-color"]));
+    const untrackedRes = await runGit(["ls-files", "--others", "--exclude-standard"]).catch(() => ({ stdout: "" }));
+    const untracked = untrackedRes.stdout.trim();
+    diffText = diffRes.stdout + (untracked ? `\n\nUntracked files:\n${untracked}\n` : "");
+  }
+
+  let truncatedNote = "";
+  if (Buffer.byteLength(diffText, "utf8") > MAX_DIFF_BYTES) {
+    diffText = Buffer.from(diffText, "utf8").subarray(0, MAX_DIFF_BYTES).toString("utf8");
+    truncatedNote = `\n\n[Note: Diff truncated to ${MAX_DIFF_BYTES} bytes.]`;
+  }
+
+  const instructions =
+    extraPrompt ||
+    "Review the changes below for real bugs, security risks, race conditions, error-handling gaps, and regressions. Prioritize concrete, actionable findings with file paths and line numbers.";
+  const body = diffText.trim() || "(No diff content found.)";
+  return `${instructions}\nDo not run commands or modify files; review the provided diff directly.\n\nTarget: ${label}\n\n\`\`\`diff\n${body}\n\`\`\`${truncatedNote}`;
 }
 
 function resolveDir(raw, required) {
@@ -184,6 +243,12 @@ function formatItemText(item) {
   return "";
 }
 
+function makeAmbiguousError(message) {
+  const err = new Error(message);
+  err.ambiguous = true;
+  return err;
+}
+
 // ponytail: single shared `codex app-server --stdio` child per MCP host; pool per workspace only if heavy parallel load requires it.
 export class CodexAppServer {
   constructor(env = process.env, router = ProviderRouter.fromEnvironment(env)) {
@@ -191,10 +256,20 @@ export class CodexAppServer {
     this.router = router;
     this.child = null;
     this.ready = null;
+    this.processGen = 0;
     this.nextId = 1;
     this.pending = new Map();
     this.turns = new Map();
     this.threadMeta = new Map();
+  }
+
+  #rememberThread(threadId, meta) {
+    if (this.threadMeta.has(threadId)) this.threadMeta.delete(threadId);
+    this.threadMeta.set(threadId, { ...meta, processGen: this.processGen });
+    while (this.threadMeta.size > MAX_THREAD_META) {
+      const oldest = this.threadMeta.keys().next().value;
+      this.threadMeta.delete(oldest);
+    }
   }
 
   async ensureStarted() {
@@ -218,6 +293,7 @@ export class CodexAppServer {
       windowsHide: true,
     });
     this.child = child;
+    this.processGen += 1;
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => this.#onLine(line));
@@ -227,7 +303,8 @@ export class CodexAppServer {
       if (this.child !== child) return;
       this.child = null;
       this.ready = null;
-      const err = new Error(`Codex app-server closed (${reason}).`);
+      this.threadMeta.clear();
+      const err = makeAmbiguousError(`Codex app-server closed (${reason}).`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
       for (const [, t] of this.turns) t.reject(err);
@@ -270,17 +347,26 @@ export class CodexAppServer {
       return;
     }
 
+    if (!msg || typeof msg !== "object") return;
+
     if (msg.id !== undefined && msg.method === undefined) {
       const waiter = this.pending.get(msg.id);
       if (!waiter) return;
       this.pending.delete(msg.id);
-      if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-      else waiter.resolve(msg.result);
+      if (msg.error) {
+        const err = new Error(msg.error.message || JSON.stringify(msg.error));
+        if (msg.error.code !== undefined) err.code = msg.error.code;
+        waiter.reject(err);
+      } else {
+        waiter.resolve(msg.result);
+      }
       return;
     }
 
     if (msg.id !== undefined && msg.method !== undefined) {
-      if (msg.method.toLowerCase().includes("approval")) {
+      if (typeof msg.method !== "string") {
+        this.#send({ id: msg.id, error: { code: -32600, message: "Invalid request method." } });
+      } else if (msg.method.toLowerCase().includes("approval")) {
         this.#send({ id: msg.id, result: { decision: "decline" } });
       } else {
         this.#send({
@@ -291,10 +377,15 @@ export class CodexAppServer {
       return;
     }
 
+    if (typeof msg.method !== "string") return;
+
     const params = msg.params || {};
     const threadId = params.threadId || params.turn?.threadId;
     const tracker = threadId ? this.turns.get(threadId) : null;
     if (!tracker) return;
+
+    const eventTurnId = params.turnId || params.turn?.id;
+    if (tracker.turnId && eventTurnId && eventTurnId !== tracker.turnId) return;
 
     if (msg.method === "item/agentMessage/delta" && typeof params.delta === "string") {
       tracker.deltas += params.delta;
@@ -305,12 +396,22 @@ export class CodexAppServer {
       tracker.tokenUsage = params.tokenUsage.last;
     } else if (msg.method === "error") {
       tracker.lastError = params.error?.message || params.message || JSON.stringify(params);
+      const httpCode = params.error?.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode;
+      if (httpCode) tracker.lastStatusCode = httpCode;
     } else if (msg.method === "turn/completed") {
-      this.turns.delete(threadId);
+      if (this.turns.get(threadId) === tracker) {
+        this.turns.delete(threadId);
+      }
       const turn = params.turn || {};
-      if (turn.status === "failed") {
-        const detail = turn.error?.message || tracker.lastError || "Turn failed.";
-        tracker.reject(new Error(detail));
+      if (turn.status !== "completed") {
+        const detail =
+          turn.error?.message ||
+          tracker.lastError ||
+          (turn.status === "interrupted" ? "Codex turn was interrupted." : `Turn ended with status "${turn.status ?? "unknown"}".`);
+        const err = new Error(detail);
+        if (tracker.lastStatusCode) err.statusCode = tracker.lastStatusCode;
+        if (turn.status === "interrupted") err.ambiguous = true;
+        tracker.reject(err);
         return;
       }
       const fromTurn = Array.isArray(turn.items)
@@ -325,40 +426,71 @@ export class CodexAppServer {
     }
   }
 
-  async runTurn(threadId, startRpc, timeoutMs) {
+  runTurn(threadId, startRpc, timeoutMs) {
     if (this.turns.has(threadId)) {
-      throw new Error(`Thread ${threadId} already has an active turn.`);
+      return Promise.reject(new Error(`Thread ${threadId} already has an active turn.`));
     }
-    let activeTurnId = null;
-    let timer;
-    const completion = new Promise((resolveTurn, rejectTurn) => {
-      this.turns.set(threadId, {
+
+    return new Promise((resolveTurn, rejectTurn) => {
+      let settled = false;
+      let startSent = false;
+      let activeTurnId = null;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (this.turns.get(threadId) === tracker) {
+          this.turns.delete(threadId);
+        }
+      };
+
+      const finish = (ok, value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (ok) resolveTurn(value);
+        else rejectTurn(value);
+      };
+
+      const tracker = {
+        turnId: null,
         items: [],
         deltas: "",
         lastError: "",
-        tokenUsage: null,
-        resolve: resolveTurn,
-        reject: rejectTurn,
-      });
-      timer = setTimeout(() => {
-        this.turns.delete(threadId);
+        lastStatusCode: null,
+        resolve: (value) => finish(true, value),
+        reject: (err) => finish(false, err),
+      };
+      this.turns.set(threadId, tracker);
+
+      const timer = setTimeout(() => {
         if (activeTurnId) {
           this.rpc("turn/interrupt", { threadId, turnId: activeTurnId }).catch(() => {});
         }
-        rejectTurn(new Error(`Codex turn timed out after ${timeoutMs}ms.`));
+        const err = new Error(`Codex turn timed out after ${timeoutMs}ms.`);
+        if (startSent) err.ambiguous = true;
+        finish(false, err);
       }, timeoutMs);
-    });
 
-    try {
-      const started = await startRpc();
-      activeTurnId = started?.turn?.id ?? null;
-      return await completion;
-    } catch (err) {
-      this.turns.delete(threadId);
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
+      startSent = true;
+      Promise.resolve()
+        .then(() => startRpc())
+        .then(
+          (started) => {
+            const turnId = started?.turn?.id ?? null;
+            if (settled) {
+              if (turnId) {
+                this.rpc("turn/interrupt", { threadId, turnId }).catch(() => {});
+              }
+              return;
+            }
+            activeTurnId = turnId;
+            tracker.turnId = turnId;
+          },
+          (err) => {
+            finish(false, err);
+          },
+        );
+    });
   }
 
   async #finalizeUsage({ providerMeta, role, effort, tokenUsage }) {
@@ -386,11 +518,27 @@ export class CodexAppServer {
       preferredProvider,
       effectiveModel,
       async ({ threadOverride, providerMeta: meta, rotated }) => {
-        let activeThreadId = !rotated && cfg.threadId ? cfg.threadId : null;
+        let activeThreadId = null;
         let threadResetNotice = null;
-        if (rotated && cfg.threadId) {
+
+        if (cfg.threadId && !rotated) {
+          const sameProcess = pinnedMeta && pinnedMeta.processGen === this.processGen;
+          const sameProvider = sameProcess && pinnedMeta.providerId === meta.id;
+          const sameSlot = sameProcess && pinnedMeta.slotIdx === meta.slotIdx;
+          if (!sameProcess || !sameProvider || !sameSlot) {
+            const reason = !sameProcess
+              ? "previous session is no longer loaded in app-server"
+              : !sameProvider
+                ? `provider changed (${pinnedMeta.providerId} -> ${meta.id})`
+                : `active API key slot changed`;
+            threadResetNotice = `[Routing Notice] Started new thread on "${meta.name}" because thread ${cfg.threadId} could not be reused (${reason}).`;
+          } else {
+            activeThreadId = cfg.threadId;
+          }
+        } else if (rotated && cfg.threadId) {
           threadResetNotice = `[Routing Notice] Started new thread on "${meta.name}" because previous thread ${cfg.threadId} could not continue on its original key/provider.`;
         }
+
         if (!activeThreadId) {
           const res = await this.rpc("thread/start", {
             cwd: cfg.cwd,
@@ -401,7 +549,12 @@ export class CodexAppServer {
           });
           activeThreadId = res?.thread?.id;
           if (!activeThreadId) throw new Error("Codex app-server did not return a thread id.");
-          this.threadMeta.set(activeThreadId, { providerId: meta.id, cwd: cfg.cwd, sandbox: cfg.sandbox });
+          this.#rememberThread(activeThreadId, {
+            providerId: meta.id,
+            slotIdx: meta.slotIdx,
+            cwd: cfg.cwd,
+            sandbox: cfg.sandbox,
+          });
         }
 
         const turnRes = await this.runTurn(
@@ -418,6 +571,7 @@ export class CodexAppServer {
         );
         return { threadId: activeThreadId, text: turnRes.text, tokenUsage: turnRes.tokenUsage, resetNotice: threadResetNotice };
       },
+      { allowAmbiguousFallback: cfg.sandbox === "read-only" },
     );
 
     const usageLines = await this.#finalizeUsage({
@@ -437,6 +591,12 @@ export class CodexAppServer {
 
   async review(rawArgs) {
     const cfg = validateReviewArgs(rawArgs, this.env);
+    const reviewMode = this.router.resolveReviewMode(cfg.provider, cfg.mode, this.env);
+    const diffPrompt =
+      reviewMode === "diff"
+        ? await collectGitReviewPrompt(cfg.cwd, cfg.target, cfg.extraPrompt)
+        : null;
+
     await this.ensureStarted();
     const effectiveModel = cfg.model ?? this.env.CODEX_DEFAULT_MODEL ?? null;
 
@@ -453,18 +613,37 @@ export class CodexAppServer {
             ...(threadOverride.config || {}),
             model_reasoning_effort: cfg.effort,
           },
-          ...(cfg.extraPrompt ? { developerInstructions: cfg.extraPrompt } : {}),
+          ...(reviewMode === "native" && cfg.extraPrompt ? { developerInstructions: cfg.extraPrompt } : {}),
           ...(threadOverride.modelProvider ? { modelProvider: threadOverride.modelProvider } : {}),
           ...(threadOverride.model ? { model: threadOverride.model } : {}),
         });
         const threadId = res?.thread?.id;
         if (!threadId) throw new Error("Codex app-server did not return a thread id.");
-        return this.runTurn(
-          threadId,
-          () => this.rpc("review/start", { threadId, target: cfg.target }),
-          cfg.timeoutMs,
-        );
+        try {
+          if (reviewMode === "diff") {
+            return await this.runTurn(
+              threadId,
+              () =>
+                this.rpc("turn/start", {
+                  threadId,
+                  approvalPolicy: "never",
+                  effort: cfg.effort,
+                  input: [{ type: "text", text: diffPrompt }],
+                  ...(threadOverride.model ? { model: threadOverride.model } : {}),
+                }),
+              cfg.timeoutMs,
+            );
+          }
+          return await this.runTurn(
+            threadId,
+            () => this.rpc("review/start", { threadId, target: cfg.target }),
+            cfg.timeoutMs,
+          );
+        } finally {
+          this.threadMeta.delete(threadId);
+        }
       },
+      { allowAmbiguousFallback: true },
     );
 
     const usageLines = await this.#finalizeUsage({
@@ -484,6 +663,7 @@ export class CodexAppServer {
     this.child?.kill("SIGTERM");
     this.child = null;
     this.ready = null;
+    this.threadMeta.clear();
   }
 }
 

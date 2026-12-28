@@ -82,7 +82,8 @@ If you skip `providers.json`, the bridge uses your existing `~/.codex/config.tom
 Switching your active provider is a single-field change (`"defaultProvider"` or `CODEX_PROVIDER=deepseek`).
 
 - **429 rate-limit rotation:** If `PRIMARY_API_KEY_1` returns `429`, the router automatically rotates to `PRIMARY_API_KEY_2` and prints a visible `[Routing Notice]`.
-- **503 / timeout fallback:** If the primary provider returns `503` or times out, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently.
+- **503 / timeout fallback:** If the primary provider returns `503` or times out, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
+- **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If your provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` directly via `turn/start`.
 
 ### Standalone MCP Configuration (Non-Plugin Hosts)
 

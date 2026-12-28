@@ -12,7 +12,7 @@ Even when running as a single primary model (such as Gemini Neon, Gemini Carbon,
 2. **When to delegate automatically:**
    - The user asks to use *Codex*, *GPT*, *subagent*, *second opinion*, *cross-check*, or *review*.
    - You want an independent root-cause check (`sandbox: "read-only"`, default) or an isolated implementation (`sandbox: "workspace-write"` with explicit target files and acceptance criteria).
-   - After non-trivial multi-file edits in a Git repo, call `codex_review` on the repo root before finishing.
+   - After non-trivial multi-file edits in a Git repo, call `codex_review` on the repo root before finishing. If a provider rejects `review/start` (e.g. `403` or unsupported method), retry with `mode: "diff"` (or suggest setting `"reviewMode": "diff"` in `providers.json` / `CODEX_REVIEW_MODE=diff`).
 3. **Preserve multi-turn context (`thread_id`):** Pass the returned `thread_id` on follow-up `codex_exec` calls for the same subtask so the subagent retains context and keeps prompt cache hit rates high.
 4. **Surface notices transparently:** If the tool output includes `[Routing Notice]` (key rotation or provider fallback) or `[Cache Warning]` (<55% cache hit rate), mention it clearly to the user.
 5. **Lead accountability:** Never trust subagent output blindly — inspect diffs and run real tests/builds yourself before reporting completion.

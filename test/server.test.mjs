@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,11 +7,11 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { clampTimeout, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
+import { clampTimeout, CodexAppServer, createMcpHandler, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
 
 const SERVER_PATH = resolve(fileURLToPath(new URL(".", import.meta.url)), "../src/server.mjs");
 
-test("validation guards boundaries and defaults", () => {
+test("validation guards boundaries, defaults, and git flag injection", () => {
   assert.equal(clampTimeout(10), 5_000);
   assert.equal(clampTimeout(999_999), 600_000);
 
@@ -21,12 +21,15 @@ test("validation guards boundaries and defaults", () => {
   assert.throws(() => validateExecArgs({ prompt: "x", sandbox: "danger-full-access" }, {}), /Invalid sandbox/);
   assert.throws(() => validateExecArgs({ prompt: "   " }, {}), /non-empty/);
 
-  const revBase = validateReviewArgs({ cwd: process.cwd(), base: "main" }, {});
+  const revBase = validateReviewArgs({ cwd: process.cwd(), base: "main", mode: "diff" }, {});
   assert.deepEqual(revBase.target, { type: "baseBranch", branch: "main" });
+  assert.equal(revBase.mode, "diff");
   assert.throws(() => validateReviewArgs({ cwd: process.cwd(), base: "main", commit: "abc" }, {}), /not both/);
+  assert.throws(() => validateReviewArgs({ cwd: process.cwd(), base: "--output=/tmp/x" }, {}), /Invalid base/);
+  assert.throws(() => validateReviewArgs({ cwd: process.cwd(), mode: "bogus" }, {}), /Invalid mode/);
 });
 
-test("MCP stdio <-> mock codex app-server handles multi-turn, approval decline, review, and errors", async () => {
+test("MCP stdio <-> mock codex app-server handles multi-turn, approval decline, review, malformed method, and errors", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "codex-appserver-test-"));
   const mockPath = join(tempDir, "mock-app-server.mjs");
 
@@ -58,6 +61,17 @@ rl.on("line", (line) => {
       send({ id: 9001, method: "item/commandExecution/requestApproval", params: { threadId, turnId } });
       return;
     }
+    if (text === "MALFORMED_REQ") {
+      // Non-string method must not crash bridge (L3)
+      send({ id: 9002, method: 12345, params: {} });
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text: "survived" } } });
+      send({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", items: [] } } });
+      return;
+    }
+    if (text === "INTERRUPTED") {
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted", items: [] } } });
+      return;
+    }
     if (text === "FAIL_TURN") {
       send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: "upstream boom" } } } });
       return;
@@ -72,7 +86,6 @@ rl.on("line", (line) => {
     send({ method: "item/completed", params: { threadId, turnId, item: { type: "exitedReviewMode", review: "Reviewed " + target.type } } });
     send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
   } else if (msg.id === 9001) {
-    // Bridge declined approval -> finish turn cleanly instead of hanging
     const threadId = "thread_1";
     send({ method: "item/completed", params: { threadId, turnId: "turn_2", item: { type: "agentMessage", text: "decision=" + msg.result?.decision } } });
     send({ method: "turn/completed", params: { threadId, turn: { id: "turn_2", status: "completed", items: [] } } });
@@ -82,7 +95,7 @@ rl.on("line", (line) => {
   await writeFile(mockPath, mockAppServer, "utf8");
 
   const child = spawn(process.execPath, [SERVER_PATH], {
-    env: { ...process.env, CODEX_NODE_SCRIPT: mockPath },
+    env: { ...process.env, CODEX_NODE_SCRIPT: mockPath, CODEX_LEDGER_FILE: "off" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const rl = createInterface({ input: child.stdout });
@@ -103,53 +116,137 @@ rl.on("line", (line) => {
 
   try {
     const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "2.0.0");
+    assert.equal(init.result.serverInfo.version, "2.1.0");
 
     const list = await rpc(2, "tools/list");
     assert.equal(list.result.tools.length, TOOLS.length);
 
-    // Turn 1 starts thread_1
-    const t1 = await rpc(3, "tools/call", {
-      name: "codex_exec",
-      arguments: { prompt: "first", cwd: tempDir },
-    });
+    const t1 = await rpc(3, "tools/call", { name: "codex_exec", arguments: { prompt: "first", cwd: tempDir } });
     assert.equal(t1.result.isError, false);
     assert.match(t1.result.content[0].text, /\[thread_id: thread_1\]/);
     assert.match(t1.result.content[0].text, /turns=1:first/);
 
-    // Turn 2 reuses thread_1 AND triggers approval auto-decline without hanging
-    const t2 = await rpc(4, "tools/call", {
-      name: "codex_exec",
-      arguments: { prompt: "ASK_APPROVAL", thread_id: "thread_1" },
-    });
+    const t2 = await rpc(4, "tools/call", { name: "codex_exec", arguments: { prompt: "ASK_APPROVAL", thread_id: "thread_1" } });
     assert.equal(t2.result.isError, false);
     assert.match(t2.result.content[0].text, /decision=decline/);
 
-    // Turn 3 proves multi-turn state stayed alive in the same app-server process
-    const t3 = await rpc(5, "tools/call", {
-      name: "codex_exec",
-      arguments: { prompt: "third", thread_id: "thread_1" },
-    });
+    const t3 = await rpc(5, "tools/call", { name: "codex_exec", arguments: { prompt: "third", thread_id: "thread_1" } });
     assert.match(t3.result.content[0].text, /turns=3:first\|ASK_APPROVAL\|third/);
 
-    // Review via review/start + exitedReviewMode
-    const rev = await rpc(6, "tools/call", {
-      name: "codex_review",
-      arguments: { cwd: tempDir, base: "main" },
-    });
+    // L3: non-string server request method does not crash bridge
+    const t4 = await rpc(6, "tools/call", { name: "codex_exec", arguments: { prompt: "MALFORMED_REQ", thread_id: "thread_1" } });
+    assert.equal(t4.result.isError, false);
+    assert.match(t4.result.content[0].text, /survived/);
+
+    // M1: interrupted status must reject as error
+    const intr = await rpc(7, "tools/call", { name: "codex_exec", arguments: { prompt: "INTERRUPTED", cwd: tempDir } });
+    assert.equal(intr.result.isError, true);
+    assert.match(intr.result.content[0].text, /interrupted/i);
+
+    // Native review/start
+    const rev = await rpc(8, "tools/call", { name: "codex_review", arguments: { cwd: tempDir, base: "main" } });
     assert.equal(rev.result.isError, false);
     assert.equal(rev.result.content[0].text, "Reviewed baseBranch");
 
     // Failed turn surfaces upstream error
-    const fail = await rpc(7, "tools/call", {
-      name: "codex_exec",
-      arguments: { prompt: "FAIL_TURN", cwd: tempDir },
-    });
+    const fail = await rpc(9, "tools/call", { name: "codex_exec", arguments: { prompt: "FAIL_TURN", cwd: tempDir } });
     assert.equal(fail.result.isError, true);
     assert.match(fail.result.content[0].text, /upstream boom/);
   } finally {
     child.stdin.end();
     child.kill("SIGTERM");
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("runTurn bounds slow startRpc timeout, interrupts late turn, avoids unhandled rejection, and rejects overlapping turns (H1/H2/H3)", async () => {
+  const server = new CodexAppServer({ CODEX_LEDGER_FILE: "off" });
+  const interrupts = [];
+  server.rpc = async (method, params) => {
+    if (method === "turn/interrupt") interrupts.push(params);
+    return {};
+  };
+
+  let resolveStart;
+  const timedOutPromise = server.runTurn(
+    "thr_slow",
+    () => new Promise((r) => { resolveStart = r; }),
+    40,
+  );
+
+  // Overlapping turn on same thread must reject without clobbering tracker (H3)
+  await assert.rejects(
+    () => server.runTurn("thr_slow", async () => ({ turn: { id: "t_dup" } }), 100),
+    /already has an active turn/,
+  );
+
+  // Timeout fires even while startRpc is still pending (H1/H2)
+  await assert.rejects(timedOutPromise, (err) => {
+    assert.match(err.message, /timed out after 40ms/);
+    assert.equal(err.ambiguous, true);
+    return true;
+  });
+
+  // Late startRpc resolves -> must send turn/interrupt for late turn id
+  resolveStart({ turn: { id: "turn_late" } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(interrupts, [{ threadId: "thr_slow", turnId: "turn_late" }]);
+  assert.equal(server.turns.size, 0);
+});
+
+test("codex_review mode=diff sends git diff via turn/start and cleans up ephemeral threadMeta (M3)", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-diff-review-"));
+  const mockPath = join(tempDir, "mock-diff-server.mjs");
+
+  // Initialize tiny git repo with one modified file
+  execFileSync("git", ["init", "-b", "main"], { cwd: tempDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: tempDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tempDir });
+  await writeFile(join(tempDir, "app.js"), "export const a = 1;\n", "utf8");
+  execFileSync("git", ["add", "app.js"], { cwd: tempDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: tempDir });
+  await writeFile(join(tempDir, "app.js"), "export const a = 2;\n", "utf8");
+
+  const mockScript = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  else if (msg.method === "thread/start") send({ id: msg.id, result: { thread: { id: "thr_diff" } } });
+  else if (msg.method === "review/start") {
+    send({ id: msg.id, error: { message: "review/start should not be called in diff mode" } });
+  } else if (msg.method === "turn/start") {
+    const prompt = msg.params.input[0].text;
+    const hasDiff = prompt.includes("export const a = 2;");
+    send({ id: msg.id, result: { turn: { id: "turn_diff", status: "inProgress" } } });
+    send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId: "turn_diff", item: { type: "agentMessage", text: "diff_ok=" + hasDiff + "|effort=" + msg.params.effort } } });
+    send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "turn_diff", status: "completed", items: [] } } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_REVIEW_MODE: "diff",
+  });
+
+  try {
+    const res = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_review", arguments: { cwd: tempDir, uncommitted: true } },
+    });
+    assert.equal(res.result.isError, false);
+    assert.equal(res.result.content[0].text, "diff_ok=true|effort=xhigh");
+  } finally {
+    handler.close();
     await rm(tempDir, { recursive: true, force: true });
   }
 });

@@ -21,5 +21,5 @@ Coordinate work between your primary Antigravity model (Lead) and third-party mo
 1. **Plan (Lead):** Read the failing test or stack trace and pinpoint the candidate files.
 2. **Fix (`fixer`):** Call `codex_exec({ role: "fixer", sandbox: "workspace-write", cwd, prompt })`.
 3. **Verify (`verify`):** Run tests yourself; for subtle invariants, follow up on the same `thread_id` or start a `verify` pass (`sandbox: "read-only"`).
-4. **Review (`reviewer`):** Run `codex_review({ cwd, uncommitted: true })` to catch regressions.
+4. **Review (`reviewer`):** Run `codex_review({ cwd, uncommitted: true })` to catch regressions. If the provider does not support or restricts `review/start`, pass `mode: "diff"` (or configure `"reviewMode": "diff"` in `providers.json` / `CODEX_REVIEW_MODE=diff`) so the bridge sends `git diff` / `git show` through `turn/start`.
 5. **Check spend (`codex_ledger`):** Call `codex_ledger({ limit: 10 })` when the user asks about token spend or cache hit efficiency.

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { buildUsageRecord, formatUsageLines, resolveRoleEffort, ROLE_EFFORT } from "../src/ledger.mjs";
+import { buildUsageRecord, formatUsageLines, resolveLedgerPath, resolveRoleEffort, ROLE_EFFORT, summarizeLedger } from "../src/ledger.mjs";
 import { createMcpHandler } from "../src/server.mjs";
 
 test("role-to-effort maps fixer/verify/reviewer/architect and respects overrides", () => {
@@ -44,6 +44,21 @@ test("buildUsageRecord computes uncached tokens and warns strictly below 55% cac
   });
   assert.equal(healthy.lowCacheWarning, false);
   assert.doesNotMatch(formatUsageLines(healthy).join("\n"), /\[Cache Warning\]/);
+
+  // M9: NaN / Infinity / float token counts are sanitized to safe non-negative integers
+  const sanitized = buildUsageRecord({
+    provider: "OpenCompat",
+    model: "gpt-test",
+    tokenUsage: { inputTokens: "invalid", cachedInputTokens: 50, outputTokens: 12.9 },
+  });
+  assert.equal(sanitized.inputTokens, 0);
+  assert.equal(sanitized.cachedInputTokens, 0);
+  assert.equal(sanitized.uncachedInputTokens, 0);
+  assert.equal(sanitized.outputTokens, 12);
+  assert.equal(sanitized.cacheHitRate, null);
+
+  // L1: whitespace around disable sentinel still disables ledger
+  assert.equal(resolveLedgerPath({ CODEX_LEDGER_FILE: " off " }), null);
 });
 
 test("end-to-end role effort forwarding, JSONL ledger persistence, low-cache warning, and codex_ledger summary", async () => {
@@ -152,6 +167,13 @@ rl.on("line", (line) => {
     });
     assert.equal(summary.result.isError, false);
     assert.match(summary.result.content[0].text, /Total runs: 2.*avg_cache_hit=50\.0%.*low_cache_warnings=1/);
+
+    // L2: invalid string limit defaults safely; 0 returns totals without recent lines
+    const badLimit = await summarizeLedger("invalid", { CODEX_LEDGER_FILE: ledgerPath });
+    assert.match(badLimit, /Recent 2 run\(s\):/);
+    const zeroLimit = await summarizeLedger(0, { CODEX_LEDGER_FILE: ledgerPath });
+    assert.match(zeroLimit, /Total runs: 2/);
+    assert.doesNotMatch(zeroLimit, /Recent /);
   } finally {
     handler.close();
     await rm(tempDir, { recursive: true, force: true });

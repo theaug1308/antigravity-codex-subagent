@@ -10,6 +10,7 @@
       "name": "Primary OpenAI-Compatible",
       "baseUrl": "https://api.example.com/v1",
       "wireApi": "responses",
+      "reviewMode": "native",
       "model": "gpt-5-codex",
       "keyEnv": [
         "PRIMARY_API_KEY_1",

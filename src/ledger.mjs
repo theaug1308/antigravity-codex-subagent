@@ -13,6 +13,12 @@ export const ROLE_EFFORT = Object.freeze({
   architect: "max",
 });
 
+function toSafeTokenInt(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(n));
+}
+
 export function resolveRoleEffort(role, explicitEffort, fallbackEffort) {
   if (role != null && role !== "") {
     if (typeof role !== "string" || !(role in ROLE_EFFORT)) {
@@ -25,18 +31,18 @@ export function resolveRoleEffort(role, explicitEffort, fallbackEffort) {
 }
 
 export function resolveLedgerPath(env = process.env) {
-  const configured = env.CODEX_LEDGER_FILE;
+  const configured = typeof env.CODEX_LEDGER_FILE === "string" ? env.CODEX_LEDGER_FILE.trim() : "";
   if (configured === "off" || configured === "none" || configured === "false") return null;
-  if (configured && configured.trim()) return resolve(configured.trim());
+  if (configured) return resolve(configured);
   if (env.PLUGIN_DATA) return join(resolve(env.PLUGIN_DATA), "cost-ledger.jsonl");
   return join(homedir(), ".gemini", "antigravity", "codex-cost-ledger.jsonl");
 }
 
 export function buildUsageRecord({ provider, model, role, effort, tokenUsage }) {
-  const inputTokens = Math.max(0, Number(tokenUsage?.inputTokens ?? 0));
-  const cachedInputTokens = Math.min(inputTokens, Math.max(0, Number(tokenUsage?.cachedInputTokens ?? 0)));
+  const inputTokens = toSafeTokenInt(tokenUsage?.inputTokens);
+  const cachedInputTokens = Math.min(inputTokens, toSafeTokenInt(tokenUsage?.cachedInputTokens));
   const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
-  const outputTokens = Math.max(0, Number(tokenUsage?.outputTokens ?? 0));
+  const outputTokens = toSafeTokenInt(tokenUsage?.outputTokens);
   const cacheHitRate = inputTokens > 0 ? cachedInputTokens / inputTokens : null;
   const lowCacheWarning = cacheHitRate !== null && cacheHitRate < CACHE_HIT_WARN_THRESHOLD;
 
@@ -105,10 +111,10 @@ export async function summarizeLedger(limit = 20, env = process.env) {
 
   const totals = rows.reduce(
     (acc, r) => {
-      acc.input += r.inputTokens || 0;
-      acc.cached += r.cachedInputTokens || 0;
-      acc.uncached += r.uncachedInputTokens || 0;
-      acc.output += r.outputTokens || 0;
+      acc.input += toSafeTokenInt(r.inputTokens);
+      acc.cached += toSafeTokenInt(r.cachedInputTokens);
+      acc.uncached += toSafeTokenInt(r.uncachedInputTokens);
+      acc.output += toSafeTokenInt(r.outputTokens);
       if (r.lowCacheWarning) acc.warnings += 1;
       return acc;
     },
@@ -116,17 +122,20 @@ export async function summarizeLedger(limit = 20, env = process.env) {
   );
 
   const avgHit = totals.input > 0 ? `${((totals.cached / totals.input) * 100).toFixed(1)}%` : "n/a";
-  const recent = rows.slice(-Math.max(1, Math.min(100, Math.floor(limit || 20))));
+  const parsedLimit = typeof limit === "number" && Number.isFinite(limit) ? Math.floor(limit) : 20;
+  const count = parsedLimit === 0 ? 0 : Math.max(1, Math.min(100, parsedLimit));
+  const recent = count === 0 ? [] : rows.slice(-count);
   const recentLines = recent.map((r) => {
     const pct = r.cacheHitRate === null ? "n/a" : `${(r.cacheHitRate * 100).toFixed(1)}%`;
-    return `- ${r.timestamp} | ${r.provider}/${r.model} | role=${r.role ?? "-"} effort=${r.effort} | in=${r.inputTokens} (cached=${r.cachedInputTokens}, uncached=${r.uncachedInputTokens}, hit=${pct}) out=${r.outputTokens}${r.lowCacheWarning ? " [LOW CACHE]" : ""}`;
+    return `- ${r.timestamp} | ${r.provider}/${r.model} | role=${r.role ?? "-"} effort=${r.effort} | in=${toSafeTokenInt(r.inputTokens)} (cached=${toSafeTokenInt(r.cachedInputTokens)}, uncached=${toSafeTokenInt(r.uncachedInputTokens)}, hit=${pct}) out=${toSafeTokenInt(r.outputTokens)}${r.lowCacheWarning ? " [LOW CACHE]" : ""}`;
   });
 
-  return [
+  const out = [
     `Ledger: ${filePath}`,
     `Total runs: ${rows.length} | input=${totals.input} (cached=${totals.cached}, uncached=${totals.uncached}, avg_cache_hit=${avgHit}) | output=${totals.output} | low_cache_warnings=${totals.warnings}`,
-    "",
-    `Recent ${recent.length} run(s):`,
-    ...recentLines,
-  ].join("\n");
+  ];
+  if (recent.length) {
+    out.push("", `Recent ${recent.length} run(s):`, ...recentLines);
+  }
+  return out.join("\n");
 }
