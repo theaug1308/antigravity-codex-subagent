@@ -299,18 +299,32 @@ export class CodexAppServer {
     rl.on("line", (line) => this.#onLine(line));
     child.stderr.on("data", () => {});
 
-    const onExit = (reason) => {
+    const onExit = (errOrReason) => {
       if (this.child !== child) return;
       this.child = null;
       this.ready = null;
       this.threadMeta.clear();
-      const err = makeAmbiguousError(`Codex app-server closed (${reason}).`);
+      const err =
+        errOrReason instanceof Error
+          ? errOrReason
+          : makeAmbiguousError(`Codex app-server closed (${errOrReason}).`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
       for (const [, t] of this.turns) t.reject(err);
       this.turns.clear();
     };
-    child.on("error", (e) => onExit(e.message));
+    child.on("error", (e) => {
+      if (e?.code === "ENOENT") {
+        onExit(
+          new Error(
+            `Failed to start Codex CLI "${cmd}" (ENOENT). Ensure Codex CLI is installed, on PATH (or set CODEX_BIN to the executable path), and any interpreter/cwd exists.`,
+            { cause: e },
+          ),
+        );
+        return;
+      }
+      onExit(e.message);
+    });
     child.on("close", (code) => onExit(`exit ${code}`));
 
     await this.rpc("initialize", {

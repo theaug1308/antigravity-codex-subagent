@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { clampTimeout, CodexAppServer, createMcpHandler, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
+import { ProviderRouter, classifyError } from "../src/providers.mjs";
 
 const SERVER_PATH = resolve(fileURLToPath(new URL(".", import.meta.url)), "../src/server.mjs");
 
@@ -248,5 +249,54 @@ rl.on("line", (line) => {
   } finally {
     handler.close();
     await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("missing codex binary (ENOENT) returns actionable error and never invokes fallback providers", async () => {
+  const seenProviders = [];
+  const env = {
+    ...process.env,
+    CODEX_NODE_SCRIPT: "",
+    CODEX_BIN: "definitely-missing-codex-bin-99999",
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p1",
+      fallbackOrder: ["p1", "p2"],
+      providers: {
+        p1: { baseUrl: "https://p1.example.com/v1", wireApi: "responses", model: "m1", keyEnv: "K1" },
+        p2: { baseUrl: "https://p2.example.com/v1", wireApi: "chat", model: "m2", keyEnv: "K2" },
+      },
+    }),
+    K1: "secret_k1_12345",
+    K2: "secret_k2_67890",
+  };
+  const router = ProviderRouter.fromEnvironment(env);
+  const origExec = router.execute.bind(router);
+  router.execute = (pref, model, fn, opts) =>
+    origExec(
+      pref,
+      model,
+      (ctx) => {
+        seenProviders.push(ctx.providerMeta.id);
+        return fn(ctx);
+      },
+      opts,
+    );
+
+  const server = new CodexAppServer(env, router);
+  try {
+    await assert.rejects(
+      () => server.exec({ prompt: "hi", cwd: process.cwd() }),
+      (err) => {
+        assert.match(err.message, /Failed to start Codex CLI.*\(ENOENT\)/);
+        assert.match(err.message, /CODEX_BIN/);
+        assert.equal(err.cause?.code, "ENOENT");
+        assert.equal(classifyError(err), "fatal");
+        return true;
+      },
+    );
+    assert.deepEqual(seenProviders, []);
+  } finally {
+    server.close();
   }
 });
