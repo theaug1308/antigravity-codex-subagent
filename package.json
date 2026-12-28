@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-subagent",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Antigravity plugin & MCP bridge over codex app-server to orchestrate subagents running third-party models on any OpenAI-compatible provider.",
   "type": "module",
   "bin": {

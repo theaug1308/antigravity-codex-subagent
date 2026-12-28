@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Usage</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f7f8fb, #111318);
+    --panel: light-dark(#fff, #191c23);
+    --raised: light-dark(#eceff5, #242833);
+    --ink: light-dark(#171b25, #edf0f7);
+    --muted: light-dark(#565f72, #a9b2c5);
+    --border: light-dark(#dce1eb, #323848);
+    --green: var(--color-text-success, light-dark(#15734d, #65d6a4));
+    --amber: var(--color-text-warning, light-dark(#8a5700, #f4c46b));
+    --red: var(--color-text-danger, light-dark(#ac2c40, #ff8e9e));
+    --cached: light-dark(#4477ce, #80aaff);
+    --uncached: light-dark(#8659b5, #b18ae1);
+    --output: light-dark(#258681, #54bdb3);
+    font: 14px/1.45 var(--font-sans, system-ui, sans-serif);
+    background: var(--color-background-primary, var(--bg));
+    color: var(--color-text-primary, var(--ink));
+  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 1220px; margin: auto; padding: clamp(12px, 3vw, 28px); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: clamp(1.3rem, 4vw, 1.85rem); letter-spacing: -.035em; }
+  h2 { font-size: 1rem; margin-bottom: 10px; }
+  h1, p, figure { margin: 0; }
+  h2 { margin-top: 0; }
+  .muted, small, th { color: var(--color-text-secondary, var(--muted)); }
+  button, .chip, .badge { background: var(--color-background-tertiary, var(--raised)); }
+  button {
+    border: 1px solid var(--color-border-primary, var(--border));
+    border-radius: 8px; padding: 7px 14px; color: inherit; font: inherit; cursor: pointer;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--cached); outline-offset: 2px; }
+  .panel {
+    min-width: 0; padding: 14px; border: 1px solid var(--color-border-primary, var(--border));
+    border-radius: 12px; background: var(--color-background-secondary, var(--panel));
+  }
+  .grid, #dashboard { display: grid; gap: 12px; }
+  .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #notice, #dashboard { margin-top: 16px; }
+  .value { display: block; font-size: clamp(1.2rem, 3vw, 1.65rem); overflow-wrap: anywhere; }
+  .value, td, .chip { font-variant-numeric: tabular-nums; }
+  .good { color: var(--green); }
+  .warn { color: var(--amber); }
+  .bad { color: var(--red); }
+  .cached { color: var(--cached); }
+  .uncached { color: var(--uncached); }
+  .output { color: var(--output); }
+  .legend, .chips { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+  .legend span::before { content: "●"; margin-right: 5px; }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { fill: currentColor; font-size: 11px; }
+  .chip, .badge { border-radius: 999px; display: inline-block; padding: 2px 8px; }
+  .badge { font-size: .75rem; font-weight: 650; white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .86rem; white-space: nowrap; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--color-border-primary, var(--border)); }
+  tbody tr:last-child td { border-bottom: 0; }
+  [hidden] { display: none !important; }
+  @media (width < 620px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .charts { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Codex Subagent Usage</h1><p id="summary" class="muted">Run summary</p></div>
+    <button id="refresh" type="button" disabled>Refresh</button>
+  </header>
+  <p id="notice" class="panel muted" role="status"></p>
+  <div id="dashboard" hidden>
+    <section id="kpis" class="grid kpis" aria-label="Usage totals"></section>
+    <div class="grid charts">
+      <figure class="panel">
+        <h2>Tokens per recent run</h2>
+        <div id="tokens"></div>
+        <figcaption class="legend"><span class="cached">Cached input</span><span class="uncached">Uncached input</span><span class="output">Output</span></figcaption>
+      </figure>
+      <figure class="panel">
+        <h2>Cache hit per recent run</h2>
+        <div id="cache"></div>
+        <figcaption id="threshold" class="muted"></figcaption>
+      </figure>
+    </div>
+    <section class="panel"><h2>Key Pool Health</h2><div id="health" class="chips"></div></section>
+    <section class="panel">
+      <h2>Recent Runs</h2>
+      <div class="scroll" tabindex="0" role="region" aria-label="Recent runs table">
+        <table>
+          <thead><tr><th>Time</th><th>Provider / model</th><th>Role / effort</th><th>In</th><th>Cached</th><th>Out</th><th>Cache hit</th><th>Status</th><th>Cost</th></tr></thead>
+          <tbody id="runs"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+  "use strict";
+  const byId = (id) => document.getElementById(id);
+  const refresh = byId("refresh");
+  const embedded = window.parent !== window;
+  const root = document.documentElement;
+  const numbers = new Intl.NumberFormat();
+  const percents = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+  const dollars = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+  const dates = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const svgNS = "http://www.w3.org/2000/svg";
+  let nextId = 2;
+  let pendingRefresh;
+  let initialized = false;
+
+  function element(parent, tag, label, className) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (label != null) node.textContent = label;
+    return parent.appendChild(node);
+  }
+
+  function svgElement(parent, tag, attributes, label) {
+    const node = document.createElementNS(svgNS, tag);
+    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+    if (label != null) node.textContent = label;
+    return parent.appendChild(node);
+  }
+
+  const count = (value) => Number.isFinite(value) ? Math.max(0, value) : 0;
+  const ratio = (value) => Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null;
+  const percent = (value) => value == null ? "N/A" : percents.format(value);
+  const cost = (value) => Number.isFinite(value) ? dollars.format(value) : "Unpriced";
+  const pair = (a, b) => [a, b].filter(Boolean).join(" / ") || "—";
+  const rateColor = (rate, threshold) => rate == null ? "muted" : rate >= threshold ? "good" : "warn";
+
+  function notice(message) {
+    byId("notice").textContent = message;
+    byId("notice").hidden = !message;
+  }
+
+  function kpi(label, value, detail, className) {
+    const card = element(byId("kpis"), "div", null, "panel");
+    element(card, "div", label, "muted");
+    element(card, "strong", value, `value ${className || ""}`);
+    if (detail) element(card, "small", detail);
+  }
+
+  function renderCharts(runs, threshold) {
+    const series = runs;
+    const width = 440, top = 12, bottom = 130, left = 48, right = 428;
+    const step = (right - left) / Math.max(1, series.length);
+    const maxTokens = Math.max(1, ...series.map((run) => run.input + run.output));
+    const x = (index) => left + (index + .5) * step;
+    const y = (rate) => bottom - rate * (bottom - top);
+
+    function chart(id, label, tickLabel) {
+      byId(id).replaceChildren();
+      const svg = svgElement(byId(id), "svg", { viewBox: `0 0 ${width} 150`, role: "img", "aria-label": label });
+      for (const tick of [0, .5, 1]) {
+        svgElement(svg, "line", { x1: left, x2: right, y1: y(tick), y2: y(tick), stroke: "var(--color-border-primary, var(--border))" });
+        svgElement(svg, "text", { x: left - 6, y: y(tick) + 4, "text-anchor": "end", class: "muted" }, tickLabel(tick));
+      }
+      if (!series.length) svgElement(svg, "text", { x: (left + right) / 2, y: y(.45), "text-anchor": "middle" }, "No recent runs");
+      return svg;
+    }
+
+    const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+    const tokens = chart("tokens", "Stacked tokens per recent run, oldest to newest", (tick) => compact.format(tick * maxTokens));
+    series.forEach((run, index) => {
+      const group = svgElement(tokens, "g", {});
+      const label = `${run.label}: ${numbers.format(run.cached)} cached, ${numbers.format(run.uncached)} uncached, ${numbers.format(run.output)} output`;
+      svgElement(group, "title", {}, label);
+      const barWidth = Math.min(26, step * .72);
+      let total = 0;
+      for (const [amount, color] of [[run.cached, "--cached"], [run.uncached, "--uncached"], [run.output, "--output"]]) {
+        if (amount === 0) continue;
+        const before = y(total / maxTokens);
+        total += amount;
+        svgElement(group, "rect", { x: x(index) - barWidth / 2, y: y(total / maxTokens), width: barWidth,
+          height: before - y(total / maxTokens), fill: `var(${color})` });
+      }
+    });
+
+    const cache = chart("cache", "Cache hit percentage per recent run, oldest to newest", percent);
+    const points = series.flatMap((run, index) => run.rate == null ? [] : [[x(index), y(run.rate)]]);
+    if (points.length > 1) {
+      const line = points.map((point) => point.join(",")).join(" ");
+      svgElement(cache, "polygon", { points: `${points[0][0]},${bottom} ${line} ${points.at(-1)[0]},${bottom}`, fill: "var(--cached)", opacity: ".14" });
+      svgElement(cache, "polyline", { points: line, fill: "none", stroke: "var(--cached)", "stroke-width": 2 });
+    }
+    svgElement(cache, "line", { x1: left, x2: right, y1: y(threshold), y2: y(threshold), stroke: "var(--amber)", "stroke-dasharray": "5 4" });
+    series.forEach((run, index) => {
+      if (run.rate === null) return;
+      const color = run.baseline ? "muted" : rateColor(run.rate, threshold);
+      const dot = svgElement(cache, "circle", { cx: x(index), cy: y(run.rate), r: 4, class: color, fill: "currentColor" });
+      svgElement(dot, "title", {}, `${run.label}: ${percent(run.rate)}${run.baseline ? " (baseline)" : ""}`);
+    });
+    byId("threshold").textContent = `Warning threshold ${percent(threshold)}`;
+  }
+
+  function renderHealth(health) {
+    const target = byId("health");
+    target.replaceChildren();
+    for (const provider of Array.isArray(health) ? health : []) {
+      for (const slot of Array.isArray(provider?.slots) ? provider.slots : []) {
+        if (!slot || typeof slot !== "object") continue;
+        const status = slot.status ?? "unknown";
+        const countdown = status === "cooldown" ? ` · ${Math.ceil(count(slot.cooldownRemainingMs) / 1000)}s` : "";
+        const color = status === "healthy" ? "good" : status === "error" ? "bad" : ["cooldown", "recovering"].includes(status) ? "warn" : "muted";
+        const label = [provider.id, provider.model, slot.label].filter((part) => part != null).join(" / ");
+        element(target, "span", `${label ? label + " · " : ""}${status}${countdown}`, `chip ${color}`);
+      }
+    }
+    if (!target.childElementCount) element(target, "span", "No key pool status available.", "muted");
+  }
+
+  function render(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      notice("Usage data is unavailable. Try refreshing.");
+      return;
+    }
+    const totals = data.totals ?? {};
+    const threshold = ratio(data.cacheWarnThreshold) ?? .55;
+    const recent = data.recent;
+    const runs = (Array.isArray(recent) ? recent : []).filter((run) => run && typeof run === "object").map((run) => {
+      return {
+        run, input: count(run.inputTokens), cached: count(run.cachedInputTokens), uncached: count(run.uncachedInputTokens),
+        rate: ratio(run.cacheHitRate), baseline: run.isBaseline, label: pair(run.provider, run.model), output: count(run.outputTokens)
+      };
+    });
+    const totalRuns = count(totals.runs);
+    const input = count(totals.inputTokens);
+    const cached = count(totals.cachedInputTokens);
+    const uncached = count(totals.uncachedInputTokens);
+    const average = ratio(totals.avgCacheHitRate);
+    const savings = totals.totalEstimatedSavings;
+    byId("summary").textContent = `${numbers.format(totalRuns)} ${totalRuns === 1 ? "run" : "runs"} · ${percent(average)} weighted cache hit`;
+    notice(data.disabled ? "Cost ledger is disabled (CODEX_LEDGER_FILE=off)." :
+      totalRuns ? "" : "No runs yet. Run a Codex subagent, then refresh to see its usage.");
+    byId("dashboard").hidden = false;
+    byId("kpis").replaceChildren();
+    kpi("Total Runs", numbers.format(totalRuns));
+    kpi("Input Tokens", numbers.format(input), `${numbers.format(cached)} cached / ${numbers.format(uncached)} uncached`);
+    kpi("Weighted Cache Hit", percent(average), null, rateColor(average, threshold));
+    kpi("Estimated Cost", cost(totals.totalEstimatedCost), savings > 0 ? `${cost(savings)} saved by caching` : null);
+    renderCharts(runs, threshold);
+    renderHealth(data.poolHealth);
+
+    const body = byId("runs");
+    body.replaceChildren();
+    for (const { run, label, input, cached, output, rate, baseline } of [...runs].reverse()) {
+      const row = element(body, "tr");
+      const time = new Date(run.timestamp ?? NaN);
+      const lowCache = run.lowCacheWarning || (rate !== null && rate < threshold);
+      const badge = baseline ? ["BASELINE", "muted"] : lowCache ? ["LOW CACHE", "warn"] :
+        rate === null ? ["N/A", "muted"] : ["OK", "good"];
+      for (const value of [Number.isFinite(time.getTime()) ? dates.format(time) : "—", label,
+        pair(run.role, run.effort), numbers.format(input), numbers.format(cached), numbers.format(output), percent(rate)]) {
+        element(row, "td", value);
+      }
+      element(element(row, "td"), "span", badge[0], `badge ${badge[1]}`);
+      element(row, "td", cost(run.estimatedCost));
+    }
+    if (!runs.length) element(element(body, "tr"), "td", "No recent runs.", "muted").colSpan = 9;
+  }
+
+  function send(message) {
+    window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  }
+
+  function applyContext(context) {
+    if (context?.theme === "light" || context?.theme === "dark") root.dataset.theme = context.theme;
+    for (const [name, value] of Object.entries(context?.styles?.variables ?? {})) {
+      if (!/^--[\w-]+$/.test(name)) continue;
+      if (typeof value === "string") root.style.setProperty(name, value);
+      else if (value === null) root.style.removeProperty(name);
+    }
+  }
+
+  function renderResult(result) {
+    let data = result?.structuredContent;
+    if (data == null) {
+      try { data = JSON.parse(result?.content?.[0]?.text); }
+      catch { notice("Usage data is unavailable. Try refreshing."); return; }
+    }
+    render(data);
+  }
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!embedded || event.source !== window.parent || msg?.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/notifications/tool-input") return;
+    if (msg.method === "ping" && Object.hasOwn(msg, "id")) send({ id: msg.id, result: {} });
+    else if (msg.method === "ui/notifications/host-context-changed") applyContext(msg.params);
+    else if (msg.method === "ui/notifications/tool-result") renderResult(msg.params);
+    else if (!msg.method && msg.id === 1 && !initialized && msg.result) {
+      applyContext(msg.result.hostContext);
+      initialized = true;
+      refresh.disabled = false;
+      send({ method: "ui/notifications/initialized" });
+    } else if (!msg.method && pendingRefresh !== undefined && msg.id === pendingRefresh) {
+      pendingRefresh = undefined;
+      refresh.disabled = false;
+      if (msg.error) notice("Could not refresh usage. Try again.");
+      else renderResult(msg.result);
+    } else if (!msg.method && msg.id === 1 && !initialized && msg.error) {
+      notice("Could not connect to the usage host. Reopen this view to try again.");
+    }
+  });
+
+  refresh.addEventListener("click", () => {
+    pendingRefresh = nextId++;
+    refresh.disabled = true;
+    notice("Refreshing usage…");
+    send({ id: pendingRefresh, method: "tools/call", params: { name: "codex_ledger", arguments: { limit: 30, format: "json" } } });
+  });
+
+  notice(embedded ? "Waiting for usage data…" : "Open this app in Antigravity to view Codex subagent usage.");
+  if (embedded) send({ id: 1, method: "ui/initialize", params: {
+    appInfo: { name: "Codex Usage", version: "0.3.0" }, appCapabilities: {}, protocolVersion: "2026-01-26"
+  } });
+</script>
+</body>
+</html>

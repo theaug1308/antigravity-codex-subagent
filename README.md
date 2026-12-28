@@ -139,6 +139,12 @@ Set `CODEX_CACHE_WARN_THRESHOLD` to tune the cache-hit threshold (default `0.55`
 
 Call `codex_ledger` for aggregate usage, recent runs, and key-pool health. Pass `format: "json"` for machine-readable output.
 
+### Interactive Usage Dashboard (v0.3.0)
+
+In Antigravity, `codex_ledger` also ships a zero-dependency **MCP App Usage Panel** at `ui://codex-subagent/usage.html`, available inline, in the side pane `+` menu as **Codex Usage**, or full-page from the sidebar.
+It includes KPI cards, a stacked token bar chart, a cache-hit trend chart with threshold line, key-pool health chips, a recent runs table, and a live Refresh button.
+Non-UI MCP hosts continue to receive plain text or JSON.
+
 ### Offline diagnostics
 
 Run `node src/server.mjs --doctor` to check the configuration offline. It reports environment variables strictly as `set` or `missing`.

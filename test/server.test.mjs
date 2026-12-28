@@ -117,10 +117,17 @@ rl.on("line", (line) => {
 
   try {
     const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "0.2.0");
+    assert.equal(init.result.serverInfo.version, "0.3.0");
+    assert.deepEqual(init.result.capabilities.resources, {});
 
     const list = await rpc(2, "tools/list");
     assert.equal(list.result.tools.length, TOOLS.length);
+    const usageUri = "ui://codex-subagent/usage.html";
+    const ledgerTool = list.result.tools.find((tool) => tool.name === "codex_ledger");
+    assert.equal(ledgerTool._meta.ui.resourceUri, usageUri);
+    const entrypointTypes = ledgerTool._meta["com.google.antigravity/ui"].entrypoints.map((e) => e.type);
+    assert.ok(entrypointTypes.includes("aux_pane"));
+    assert.ok(entrypointTypes.includes("global"));
 
     const t1 = await rpc(3, "tools/call", { name: "codex_exec", arguments: { prompt: "first", cwd: tempDir } });
     assert.equal(t1.result.isError, false);
@@ -153,6 +160,24 @@ rl.on("line", (line) => {
     const fail = await rpc(9, "tools/call", { name: "codex_exec", arguments: { prompt: "FAIL_TURN", cwd: tempDir } });
     assert.equal(fail.result.isError, true);
     assert.match(fail.result.content[0].text, /upstream boom/);
+
+    const resources = await rpc(10, "resources/list");
+    const usage = resources.result.resources.find((resource) => resource.uri === usageUri);
+    assert.equal(usage?.mimeType, "text/html;profile=mcp-app");
+
+    const page = await rpc(11, "resources/read", { uri: usageUri });
+    const html = page.result.contents[0].text;
+    assert.match(html, /ui\/initialize/);
+    assert.match(html, /<svg\b|createElementNS/);
+    assert.doesNotMatch(html, /<script\b[^>]*\ssrc\s*=|<link\b[^>]*\shref\s*=/i);
+
+    const missing = await rpc(12, "resources/read", { uri: "ui://codex-subagent/unknown.html" });
+    assert.equal(missing.error.code, -32002);
+
+    const ledger = await rpc(13, "tools/call", { name: "codex_ledger", arguments: {} });
+    assert.match(ledger.result.content[0].text, /\S/);
+    assert.ok(ledger.result.structuredContent.totals);
+    assert.ok(ledger.result.structuredContent.poolHealth);
   } finally {
     child.stdin.end();
     child.kill("SIGTERM");

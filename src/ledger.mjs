@@ -167,8 +167,7 @@ function formatPoolHealthLines(poolHealth) {
   return lines;
 }
 
-export async function summarizeLedger(limit = 20, env = process.env, options = {}) {
-  const format = options.format === "json" ? "json" : "text";
+export async function summarizeLedgerData(limit = 20, env = process.env, options = {}) {
   const poolHealth = Array.isArray(options.poolHealth) ? options.poolHealth : null;
   const filePath = resolveLedgerPath(env);
 
@@ -237,33 +236,38 @@ export async function summarizeLedger(limit = 20, env = process.env, options = {
   const count = parsedLimit === 0 ? 0 : Math.max(1, Math.min(100, parsedLimit));
   const recent = count === 0 ? [] : rows.slice(-count);
 
+  return {
+    ledgerPath: filePath,
+    disabled,
+    cacheWarnThreshold: resolveCacheWarnThreshold(env),
+    totals: {
+      ...totals,
+      avgCacheHitRate,
+      totalEstimatedCost: totalCostOut,
+      totalEstimatedSavings: totalSavingsOut,
+    },
+    poolHealth,
+    recent,
+  };
+}
+
+export async function summarizeLedger(limit = 20, env = process.env, options = {}) {
+  const format = options.format === "json" ? "json" : "text";
+  const { ledgerPath, disabled, totals, poolHealth, recent } = await summarizeLedgerData(limit, env, options);
+
   if (format === "json") {
-    return JSON.stringify(
-      {
-        ledgerPath: filePath,
-        disabled,
-        totals: {
-          ...totals,
-          avgCacheHitRate,
-          totalEstimatedCost: totalCostOut,
-          totalEstimatedSavings: totalSavingsOut,
-        },
-        poolHealth,
-        recent,
-      },
-      null,
-      2,
-    );
+    return JSON.stringify({ ledgerPath, disabled, totals, poolHealth, recent }, null, 2);
   }
 
   const poolLines = formatPoolHealthLines(poolHealth);
   if (disabled) {
     return ["Cost ledger is disabled (CODEX_LEDGER_FILE=off).", ...poolLines].join("\n");
   }
-  if (!rows.length) {
-    return [`No ledger entries yet (${filePath}).`, ...poolLines].join("\n");
+  if (!totals.runs) {
+    return [`No ledger entries yet (${ledgerPath}).`, ...poolLines].join("\n");
   }
 
+  const { avgCacheHitRate, totalEstimatedCost: totalCostOut, totalEstimatedSavings: totalSavingsOut } = totals;
   const avgHit = avgCacheHitRate !== null ? `${(avgCacheHitRate * 100).toFixed(1)}%` : "N/A";
   const costSummary =
     totalCostOut !== null
@@ -277,7 +281,7 @@ export async function summarizeLedger(limit = 20, env = process.env, options = {
   });
 
   const out = [
-    `Ledger: ${filePath}`,
+    `Ledger: ${ledgerPath}`,
     `Total runs: ${totals.runs} | input=${totals.inputTokens} (cached=${totals.cachedInputTokens}, uncached=${totals.uncachedInputTokens}, avg_cache_hit=${avgHit}) | output=${totals.outputTokens} | low_cache_warnings=${totals.lowCacheWarnings}${costSummary}`,
   ];
   if (poolLines.length) out.push("", ...poolLines);

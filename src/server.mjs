@@ -2,10 +2,10 @@
 // antigravity-codex-subagent: zero-dep MCP stdio <-> `codex app-server --stdio` bridge.
 
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
@@ -17,13 +17,17 @@ import {
   resolveRoleEffort,
   ROLE_EFFORT,
   summarizeLedger,
+  summarizeLedgerData,
 } from "./ledger.mjs";
 import { ProviderRouter } from "./providers.mjs";
 
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "antigravity-codex-subagent";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
+const USAGE_APP_URI = "ui://codex-subagent/usage.html";
+const USAGE_APP_MIME = "text/html;profile=mcp-app";
+const USAGE_APP_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "usage-app.html");
 const SANDBOXES = new Set(["read-only", "workspace-write"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ROLES = Object.keys(ROLE_EFFORT);
@@ -100,6 +104,15 @@ export const TOOLS = [
   },
   {
     name: "codex_ledger",
+    _meta: {
+      ui: { resourceUri: USAGE_APP_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Codex Usage" },
+          { type: "global", title: "Codex Usage" },
+        ],
+      },
+    },
     description:
       "Inspect the subagent token cost ledger, estimated spend/savings, cache warnings, and live key-pool health.",
     inputSchema: {
@@ -822,12 +835,35 @@ export function createMcpHandler(env = process.env) {
         id,
         result: {
           protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-03-26",
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         },
       };
     }
     if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+    if (method === "resources/list") {
+      const resources = [{
+        uri: USAGE_APP_URI,
+        name: "Codex Subagent Usage",
+        description: "Interactive token, cache hit, cost, and key-pool health dashboard.",
+        mimeType: USAGE_APP_MIME,
+        _meta: { ui: { prefersBorder: false } },
+      }];
+      return { jsonrpc: "2.0", id, result: { resources } };
+    }
+    if (method === "resources/read") {
+      if (params?.uri !== USAGE_APP_URI) {
+        return { jsonrpc: "2.0", id, error: { code: -32002, message: `Resource not found: ${params?.uri}` } };
+      }
+      const html = readFileSync(USAGE_APP_PATH, "utf8");
+      const contents = [{
+        uri: USAGE_APP_URI,
+        mimeType: USAGE_APP_MIME,
+        text: html,
+        _meta: { ui: { prefersBorder: false } },
+      }];
+      return { jsonrpc: "2.0", id, result: { contents } };
+    }
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     if (method === "tools/call") {
       try {
@@ -835,10 +871,11 @@ export function createMcpHandler(env = process.env) {
         if (params?.name === "codex_exec") text = await backend.exec(params.arguments);
         else if (params?.name === "codex_review") text = await backend.review(params.arguments);
         else if (params?.name === "codex_ledger") {
-          text = await summarizeLedger(params.arguments?.limit, env, {
-            format: params.arguments?.format,
-            poolHealth: router.enabled ? router.getPoolHealth() : [],
-          });
+          const poolHealth = router.enabled ? router.getPoolHealth() : [];
+          const limit = params.arguments?.limit;
+          text = await summarizeLedger(limit, env, { format: params.arguments?.format, poolHealth });
+          const structuredContent = await summarizeLedgerData(limit, env, { poolHealth });
+          return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], structuredContent, isError: false } };
         } else {
           return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } };
         }
