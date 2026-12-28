@@ -6,6 +6,12 @@
 
 An **Antigravity Plugin & zero-dependency MCP bridge** over the official `codex app-server --stdio` JSON-RPC protocol. It lets any Antigravity model (Gemini Neon, Carbon, Helium, Claude — *without* switching to built-in Orchestrator mode) delegate subagent tasks and code reviews to **third-party models on any OpenAI-compatible provider**.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Demo: Gemini orchestrating a fixer subagent, running npm test, and reviewing the diff with codex_review" width="900">
+</p>
+
+*Recorded output replay from a real bug-fix run against an OpenAI-compatible provider (personal paths and provider endpoint redacted).*
+
 ## Why this exists
 
 Most Codex MCP bridges only work with official Codex login and single-shot `codex exec` calls. `antigravity-codex-subagent` targets developers who want to bring **any OpenAI-compatible provider** (official APIs or third-party endpoints supporting `responses` or `chat` wire formats) into Antigravity while keeping their native Antigravity models intact.
@@ -120,31 +126,59 @@ Every completed turn appends a secret-free JSONL entry (timestamp, provider, mod
 
 ## Demo: Gemini Orchestrating a Subagent Bug Fix
 
-With the plugin enabled, simply select **Gemini Neon** (or any model) in Antigravity and ask:
+Below is a **real captured run** (personal paths redacted to `/repo/demo-auth-app`; run against an OpenAI-compatible provider via `codex app-server --stdio`):
 
-> **User:** *"Users get an unhandled TypeError in `src/auth.js` when the JWT header is missing. Fix it and review the diff."*
+> **User:** *"Fix the `TypeError` in `src/auth.js` when the Authorization header is missing, run tests, and review the diff."*
 
-1. **Gemini (Lead)** inspects `src/auth.js` and delegates the patch to a `fixer` subagent:
+1. **Baseline `npm test` (reproduced by Lead):**
+   ```text
+   ✖ parseBearerToken returns null when header is missing (0.17ms)
+     TypeError: Cannot read properties of undefined (reading 'trim')
+         at parseBearerToken (/repo/demo-auth-app/src/auth.js:2:24)
+   tests 3 | pass 2 | fail 1 | duration 56.4ms | exit code 1
+   ```
+2. **Gemini (Lead) delegates the patch to a `fixer` subagent (`effort: "medium"`):**
    ```json
    {
      "tool": "codex_exec",
      "arguments": {
        "role": "fixer",
        "sandbox": "workspace-write",
-       "cwd": "/repo/app",
-       "prompt": "Guard missing Authorization header in parseBearerToken (src/auth.js) so it returns null instead of throwing, and add a unit test in test/auth.test.js."
+       "cwd": "/repo/demo-auth-app",
+       "prompt": "Fix the bug in src/auth.js: parseBearerToken(header) throws TypeError when header is missing/null/non-string. Return null unless typeof header === \"string\". Edit only src/auth.js directly and report concisely what you changed."
      }
    }
    ```
-2. **Subagent** patches the file and returns:
+   **Actual output (`1m06s`):**
    ```text
-   [thread_id: 01a2bbbb-1ca3-71d1-94d5-2cdf28182502]
+   Updated only `src/auth.js`. `parseBearerToken` now returns `null` before calling `.trim()` when `header` is missing, `null`, or any other non-string value.
 
-   Added null guard in parseBearerToken and regression test in test/auth.test.js.
-
-   [Usage] provider=DeepSeek model=deepseek-chat role=fixer effort=medium input=8420 (cached=5600, uncached=2820, cache_hit=66.5%) output=194
+   [Usage] provider=<openai-compatible> role=fixer effort=medium input=13482 (cached=3456, uncached=10026, cache_hit=25.6%) output=57
+   [Cache Warning] Cache hit rate dropped to 25.6% (< 55%) — cached=3456, uncached=10026, output=57 (provider=<openai-compatible>, effort=medium).
    ```
-3. **Gemini (Lead)** runs `npm test` locally, then calls `codex_review({ cwd: "/repo/app", uncommitted: true })` (`reviewer` / `xhigh`) to check for edge cases before reporting the verified fix.
+3. **Gemini (Lead) inspects `git diff` and verifies `npm test`:**
+   ```diff
+   diff --git a/src/auth.js b/src/auth.js
+   --- a/src/auth.js
+   +++ b/src/auth.js
+   @@ -1,4 +1,7 @@
+    export function parseBearerToken(header) {
+   +  if (typeof header !== "string") {
+   +    return null;
+   +  }
+      const parts = header.trim().split(/\s+/);
+   ```
+   ```text
+   tests 3 | pass 3 | fail 0 | duration 64.2ms | exit code 0
+   ```
+4. **Gemini (Lead) runs independent diff review via `codex_review` (`mode: "diff"`, `effort: "xhigh"`):**
+   **Actual output (`16s`):**
+   ```text
+   No actionable findings in the supplied diff. The new guard returns `null` for non-string headers, preventing `.trim()` from throwing on missing or malformed input. String headers follow the existing parsing logic. [src/auth.js:2](/repo/demo-auth-app/src/auth.js:2)
+
+   [Usage] provider=<openai-compatible> role=reviewer effort=xhigh input=12695 (cached=1305, uncached=11390, cache_hit=10.3%) output=546
+   [Cache Warning] Cache hit rate dropped to 10.3% (< 55%) — cached=1305, uncached=11390, output=546 (provider=<openai-compatible>, effort=xhigh).
+   ```
 
 ## Tests & Verification
 

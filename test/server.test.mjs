@@ -117,7 +117,7 @@ rl.on("line", (line) => {
 
   try {
     const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "2.1.0");
+    assert.equal(init.result.serverInfo.version, "0.1.0");
 
     const list = await rpc(2, "tools/list");
     assert.equal(list.result.tools.length, TOOLS.length);

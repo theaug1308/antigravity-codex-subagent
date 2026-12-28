@@ -21,7 +21,7 @@ import { ProviderRouter } from "./providers.mjs";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "antigravity-codex-subagent";
-const SERVER_VERSION = "2.1.0";
+const SERVER_VERSION = "0.1.0";
 const SANDBOXES = new Set(["read-only", "workspace-write"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ROLES = Object.keys(ROLE_EFFORT);
