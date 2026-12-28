@@ -199,6 +199,27 @@ Below is a **real captured run** (checkout location redacted; run against an Ope
    [Cache Warning] Cache hit rate dropped to 10.3% (< 55%) — cached=1305, uncached=11390, output=546 (provider=<openai-compatible>, effort=xhigh).
    ```
 
+## Verified 429 Rotation & 5-Turn Cache Benchmark
+
+### Live 429 Credential Switching (local mock HTTP + real `codex app-server`)
+Tested against a controlled loopback Responses API server returning HTTP `429` (`Retry-After: 12`) for key #1 and `200` SSE for key #2 (`codex-cli 0.180.0`, `Node v24.13.1`):
+- Key #1 received **6 requests** (1 initial + 5 internal `codex app-server` retries) before the turn failed with `429`.
+- The bridge rotated to key #2 on a new thread without restarting `app-server`; key #2 received **1 request** and returned `ROTATION_OK` with a visible `[Routing Notice]`.
+- `codex_ledger` (`format: "json"`) showed key #1 in `cooldown` (`failures: 1`, ~27.5s remaining of the 30s backoff) and key #2 `healthy` (`activeSlotIdx: 1`), confirming `codex app-server` does not forward `Retry-After` headers to the bridge.
+
+### 5-Turn Multi-Turn Cache Benchmark (3 repeated runs)
+Environment: `codex-cli 0.180.0`, `Node v24.13.1`, Windows, `role: "fixer"` (`effort: "medium"`), `sandbox: "read-only"`, `responses` wire format on an OpenAI-compatible provider (no file reads or tool calls, 5 sequential turns reusing `thread_id`, repeated 3 times = 15 turns total):
+
+| Turn | Runs (`n`) | Σ Input | Σ Cached | Weighted Hit (`Σcached / Σinput`) | Σ Output | Avg Latency |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 (baseline) | 3 | 37,463 | 9,753 | **26.0%** | 21 | 11.0s |
+| 2 | 3 | 37,544 | 10,814 | **28.8%** | 21 | 8.4s |
+| 3 | 3 | 37,619 | 11,058 | **29.4%** | 24 | 9.1s |
+| 4 | 3 | 37,706 | 11,084 | **29.4%** | 15 | 7.4s |
+| 5 | 3 | 37,787 | 11,108 | **29.4%** | 27 | 8.0s |
+
+**Honest takeaway:** On this endpoint, every minimal turn carried ~12.5k input tokens of Codex prompt/tool overhead, and prompt caching plateaued at **29.4%** from turn 3 onward (still **+3.4 pp** higher and **~27% faster** than turn 1). Actual cache hit rates depend heavily on the provider's prefix-caching policy — tune `CODEX_CACHE_WARN_THRESHOLD` (default `0.55`) to match your endpoint.
+
 ## Tests & Verification
 
 ```sh

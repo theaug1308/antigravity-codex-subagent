@@ -23,3 +23,12 @@ Coordinate work between your primary Antigravity model (Lead) and third-party mo
 3. **Verify (`verify`):** Run tests yourself; for subtle invariants, follow up on the same `thread_id` or start a `verify` pass (`sandbox: "read-only"`).
 4. **Review (`reviewer`):** Run `codex_review({ cwd, uncommitted: true })` to catch regressions. If the provider does not support or restricts `review/start`, pass `mode: "diff"` (or configure `"reviewMode": "diff"` in `providers.json` / `CODEX_REVIEW_MODE=diff`) so the bridge sends `git diff` / `git show` through `turn/start`.
 5. **Check spend (`codex_ledger`):** Call `codex_ledger({ limit: 10 })` when the user asks about token spend or cache hit efficiency.
+
+## Reporting Bridge Bugs
+
+Only for unexpected bugs in this bridge itself (protocol mismatch, `app-server` crash unrelated to provider/auth, or ledger calculation bug — **never** for provider `429`/`503`/`401`/`403`, missing API keys, or `ENOENT`):
+
+1. Run `node src/server.mjs --doctor` (safe: prints env vars strictly as `set`/`missing`).
+2. Draft a concise bug report matching `.github/ISSUE_TEMPLATE/bug_report.md` and remind the user to redact any personal paths or secrets.
+3. Give the user the link to review and submit themselves (never submit automatically):
+   `https://github.com/theaug1308/antigravity-codex-subagent/issues/new?template=bug_report.md`
