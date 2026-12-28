@@ -1,0 +1,27 @@
+{
+  "name": "antigravity-codex-subagent",
+  "version": "2.0.0",
+  "description": "Antigravity plugin & MCP bridge over codex app-server to orchestrate subagents running third-party models on any OpenAI-compatible provider.",
+  "type": "module",
+  "bin": {
+    "antigravity-codex-subagent": "./src/server.mjs"
+  },
+  "main": "./src/server.mjs",
+  "scripts": {
+    "start": "node ./src/server.mjs",
+    "test": "node --test ./test/server.test.mjs ./test/providers.test.mjs ./test/ledger.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "antigravity",
+    "codex-app-server",
+    "subagent",
+    "third-party-models",
+    "openai-compatible",
+    "mcp",
+    "codex-cli"
+  ],
+  "license": "MIT"
+}

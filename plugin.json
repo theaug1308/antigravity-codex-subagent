@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-codex-subagent",
+  "displayName": "Antigravity Codex Subagent",
+  "version": "2.0.0",
+  "author": "theaug1308",
+  "repository": "https://github.com/theaug1308/antigravity-codex-subagent",
+  "description": "Antigravity plugin & MCP bridge over codex app-server to orchestrate subagents running third-party models on any OpenAI-compatible provider with key rotation, role-based effort, and a token cost ledger.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Fix this bug with a fixer subagent and verify the patch",
+    "Run a reviewer subagent on my uncommitted Git changes",
+    "Show my subagent token cost ledger and cache hit rate"
+  ]
+}

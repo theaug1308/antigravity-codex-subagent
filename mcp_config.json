@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "codex-subagent": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/server.mjs"
+      ],
+      "env": {
+        "CODEX_BIN": "codex",
+        "PLUGIN_DATA": "${PLUGIN_DATA}",
+        "CODEX_DEFAULT_SANDBOX": "read-only",
+        "CODEX_TIMEOUT_MS": "180000"
+      }
+    }
+  }
+}
