@@ -33,6 +33,7 @@ flowchart LR
 ### Prerequisites
 - **Node.js 20+**
 - **OpenAI Codex CLI** installed (`codex --version`)
+- Verified with **codex-cli 0.180.0** on Node.js 24 (CI covers Node 20 & 22 on Ubuntu, macOS Intel, and Windows with mocks). Note that `codex app-server` is currently marked experimental upstream, so future Codex CLI updates may change protocol details.
 
 ### 1. Install as an Antigravity Plugin (Recommended)
 
@@ -248,5 +249,7 @@ All tests run locally and in GitHub Actions (Windows, macOS, Linux on Node 20 & 
 **[Questions & Setup Help](https://github.com/theaug1308/antigravity-codex-subagent/discussions)**
 
 ## License
+
+[Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
 
 [MIT](LICENSE)
