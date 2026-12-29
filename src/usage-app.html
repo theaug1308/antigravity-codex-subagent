@@ -29,6 +29,9 @@
   body { margin: 0; }
   main { max-width: 1220px; margin: auto; padding: clamp(12px, 3vw, 28px); }
   header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .refresh-controls, .refresh-controls label { display: flex; align-items: center; gap: 8px; }
+  .refresh-controls label { font-size: .85rem; }
+  .refresh-controls input { margin: 0; accent-color: var(--color-text-primary, var(--ink)); }
   h1 { font-size: clamp(1.3rem, 4vw, 1.85rem); letter-spacing: -.035em; }
   h2 { font-size: 1rem; margin-bottom: 10px; }
   h1, p, figure { margin: 0; }
@@ -78,7 +81,10 @@
 <main>
   <header>
     <div><h1>Codex Subagent Usage</h1><p id="summary" class="muted">Run summary</p></div>
-    <button id="refresh" type="button" disabled>Refresh</button>
+    <div class="refresh-controls">
+      <label class="muted"><input id="auto-refresh" type="checkbox" checked> Auto</label>
+      <button id="refresh" type="button" disabled>Refresh</button>
+    </div>
   </header>
   <p id="notice" class="panel muted" role="status"></p>
   <div id="dashboard" hidden>
@@ -111,6 +117,7 @@
   "use strict";
   const byId = (id) => document.getElementById(id);
   const refresh = byId("refresh");
+  const autoRefresh = byId("auto-refresh");
   const embedded = window.parent !== window;
   const root = document.documentElement;
   const numbers = new Intl.NumberFormat();
@@ -121,6 +128,8 @@
   let nextId = 2;
   let pendingRefresh;
   let initialized = false;
+  let receivedToolResult = false;
+  let lastPayloadJson;
 
   function element(parent, tag, label, className) {
     const node = document.createElement(tag);
@@ -224,12 +233,20 @@
     if (!target.childElementCount) element(target, "span", "No key pool status available.", "muted");
   }
 
-  function render(data) {
+  function render(data, quiet = false) {
     if (!data || typeof data !== "object" || Array.isArray(data)) {
-      notice("Usage data is unavailable. Try refreshing.");
+      if (!quiet) notice("Usage data is unavailable. Try refreshing.");
       return;
     }
     const totals = data.totals ?? {};
+    const totalRuns = count(totals.runs);
+    const message = data.disabled ? "Cost ledger is disabled (CODEX_LEDGER_FILE=off)." :
+      totalRuns ? "" : "No runs yet. Run a Codex subagent, then refresh to see its usage.";
+    if (byId("notice").textContent !== message) notice(message);
+    const payloadJson = JSON.stringify(data);
+    if (payloadJson === lastPayloadJson) return;
+    lastPayloadJson = payloadJson;
+
     const threshold = ratio(data.cacheWarnThreshold) ?? .55;
     const recent = data.recent;
     const runs = (Array.isArray(recent) ? recent : []).filter((run) => run && typeof run === "object").map((run) => {
@@ -238,15 +255,12 @@
         rate: ratio(run.cacheHitRate), baseline: run.isBaseline, label: pair(run.provider, run.model), output: count(run.outputTokens)
       };
     });
-    const totalRuns = count(totals.runs);
     const input = count(totals.inputTokens);
     const cached = count(totals.cachedInputTokens);
     const uncached = count(totals.uncachedInputTokens);
     const average = ratio(totals.avgCacheHitRate);
     const savings = totals.totalEstimatedSavings;
     byId("summary").textContent = `${numbers.format(totalRuns)} ${totalRuns === 1 ? "run" : "runs"} · ${percent(average)} weighted cache hit`;
-    notice(data.disabled ? "Cost ledger is disabled (CODEX_LEDGER_FILE=off)." :
-      totalRuns ? "" : "No runs yet. Run a Codex subagent, then refresh to see its usage.");
     byId("dashboard").hidden = false;
     byId("kpis").replaceChildren();
     kpi("Total Runs", numbers.format(totalRuns));
@@ -287,13 +301,27 @@
     }
   }
 
-  function renderResult(result) {
+  function renderResult(result, quiet = false) {
     let data = result?.structuredContent;
     if (data == null) {
       try { data = JSON.parse(result?.content?.[0]?.text); }
-      catch { notice("Usage data is unavailable. Try refreshing."); return; }
+      catch { if (!quiet) notice("Usage data is unavailable. Try refreshing."); return; }
     }
-    render(data);
+    render(data, quiet);
+  }
+
+  function requestRefresh({ silent = false }) {
+    if (!initialized || pendingRefresh !== undefined) return;
+    pendingRefresh = nextId++;
+    if (!silent) {
+      refresh.disabled = true;
+      notice("Refreshing usage…");
+    }
+    send({ id: pendingRefresh, method: "tools/call", params: { name: "codex_ledger", arguments: { limit: 30, format: "json" } } });
+  }
+
+  function pollUsage() {
+    if (autoRefresh.checked && document.visibilityState === "visible") requestRefresh({ silent: true });
   }
 
   window.addEventListener("message", (event) => {
@@ -302,28 +330,32 @@
     if (msg.method === "ui/notifications/tool-input") return;
     if (msg.method === "ping" && Object.hasOwn(msg, "id")) send({ id: msg.id, result: {} });
     else if (msg.method === "ui/notifications/host-context-changed") applyContext(msg.params);
-    else if (msg.method === "ui/notifications/tool-result") renderResult(msg.params);
-    else if (!msg.method && msg.id === 1 && !initialized && msg.result) {
+    else if (msg.method === "ui/notifications/tool-result") {
+      receivedToolResult = true;
+      renderResult(msg.params);
+    } else if (!msg.method && msg.id === 1 && !initialized && msg.result) {
       applyContext(msg.result.hostContext);
       initialized = true;
       refresh.disabled = false;
       send({ method: "ui/notifications/initialized" });
+      setInterval(pollUsage, 5000);
+      document.addEventListener("visibilitychange", pollUsage);
+      setTimeout(() => {
+        if (!receivedToolResult) pollUsage();
+      }, 1000);
     } else if (!msg.method && pendingRefresh !== undefined && msg.id === pendingRefresh) {
       pendingRefresh = undefined;
+      const quiet = !refresh.disabled && lastPayloadJson !== undefined;
       refresh.disabled = false;
-      if (msg.error) notice("Could not refresh usage. Try again.");
-      else renderResult(msg.result);
+      if (msg.error) {
+        if (!quiet) notice("Could not refresh usage. Try again.");
+      } else renderResult(msg.result, quiet);
     } else if (!msg.method && msg.id === 1 && !initialized && msg.error) {
       notice("Could not connect to the usage host. Reopen this view to try again.");
     }
   });
 
-  refresh.addEventListener("click", () => {
-    pendingRefresh = nextId++;
-    refresh.disabled = true;
-    notice("Refreshing usage…");
-    send({ id: pendingRefresh, method: "tools/call", params: { name: "codex_ledger", arguments: { limit: 30, format: "json" } } });
-  });
+  refresh.addEventListener("click", () => requestRefresh({}));
 
   notice(embedded ? "Waiting for usage data…" : "Open this app in Antigravity to view Codex subagent usage.");
   if (embedded) send({ id: 1, method: "ui/initialize", params: {
