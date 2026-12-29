@@ -91,6 +91,13 @@ Switching your active provider is a single-field change (`"defaultProvider"` or 
 - **503 / timeout fallback:** If the primary provider returns `503` or times out, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
 - **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If your provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` directly via `turn/start`.
 
+### Using with 9Router or CC Switch
+
+- **9Router:** In `providers.json`, set `"baseUrl": "http://localhost:20128/v1"`, `"wireApi": "chat"`, `"reviewMode": "diff"`, and `"keyEnv": "NINEROUTER_API_KEY"`. Set `"model"` to your configured model or combo name.
+- **CC Switch:** Omit `providers.json` to automatically inherit the provider CC Switch writes to `~/.codex/config.toml`. For multi-key 429 cooldown and fallback, point `providers.json` directly at your OpenAI-compatible endpoints.
+
+Both setups still require the `codex` CLI as the agent runtime. Models must support tool or function calling for `workspace-write` tasks.
+
 ### Standalone MCP Configuration (Non-Plugin Hosts)
 
 ```json
@@ -140,6 +147,10 @@ Set `CODEX_CACHE_WARN_THRESHOLD` to tune the cache-hit threshold (default `0.55`
 Call `codex_ledger` for aggregate usage, recent runs, and key-pool health. Pass `format: "json"` for machine-readable output.
 
 ### Interactive Usage Dashboard (v0.3.0)
+
+<p align="center">
+  <img src="assets/usage-dashboard.png" alt="Live Codex Subagent Usage dashboard rendered inside Antigravity" width="900">
+</p>
 
 In Antigravity, `codex_ledger` also ships a zero-dependency **MCP App Usage Panel** at `ui://codex-subagent/usage.html`, available inline, in the side pane `+` menu as **Codex Usage**, or full-page from the sidebar.
 It includes KPI cards, a stacked token bar chart, a cache-hit trend chart with threshold line, key-pool health chips, a recent runs table, and a live Refresh button.
@@ -233,6 +244,8 @@ npm test
 ```
 
 All tests run locally and in GitHub Actions (Windows, macOS, Linux on Node 20 & 22) using mock `codex app-server` scripts—no real API keys required.
+
+**[Questions & Setup Help](https://github.com/theaug1308/antigravity-codex-subagent/discussions)**
 
 ## License
 
