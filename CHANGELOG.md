@@ -5,13 +5,23 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
 ### Added
 
-- Live usage dashboard screenshot (`assets/usage-dashboard.png`).
-- 9Router and CC Switch setup recipes.
-- GitHub Discussions link for questions and setup help.
-- `SECURITY.md` and `CHANGELOG.md`.
+- CLI `--version` (`-v`) and `--help` (`-h`) flags.
+- Official npm package (`antigravity-codex-subagent`) and MCP Registry manifest (`server.json` for `io.github.theaug1308/antigravity-codex-subagent`).
+- Visibility-aware 5-second auto-refresh with an `Auto` toggle in `src/usage-app.html`.
+- Live usage dashboard screenshot (`assets/usage-dashboard.png`), 9Router and CC Switch setup recipes, GitHub Discussions link, `SECURITY.md`, `CHANGELOG.md`, `.gitattributes`, and npm / MCP Radar README badges.
 - README compatibility note for `codex-cli 0.180.0` and the upstream experimental status of `codex app-server`.
+- Regression tests for symlink CLI execution, fallback `reviewMode` resolution, and manifest version parity.
+
+### Fixed
+
+- Resolve symlinks via `realpathSync` in direct entrypoint detection so `npx` and global npm bin symlinks work on macOS and Linux.
+- Resolve `reviewMode` per active provider during `codex_review` fallback so a fallback provider's `"reviewMode": "diff"` profile setting is respected.
+- Configure `server.json` npm package with `runtimeHint: "npx"` and `-y` runtime argument.
+- Add `author`, `repository`, `homepage`, and `bugs` metadata to `package.json`, and use absolute GitHub URLs for images and repository links in `README.md` so the npm package page renders cleanly.
 
 ## [0.3.0] - 2026-12-28
 

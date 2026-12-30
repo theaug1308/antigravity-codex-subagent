@@ -91,7 +91,7 @@ test("buildUsageRecord handles baseline suppression, threshold override, missing
   assert.equal(healthy.lowCacheWarning, false);
   assert.doesNotMatch(formatUsageLines(healthy).join("\n"), /\[Cache Warning\]/);
 
-  // M9: NaN / Infinity / float token counts are sanitized to safe non-negative integers
+  // NaN / Infinity / float token counts are sanitized to safe non-negative integers
   const sanitized = buildUsageRecord({
     provider: "OpenCompat",
     model: "gpt-test",
@@ -103,7 +103,7 @@ test("buildUsageRecord handles baseline suppression, threshold override, missing
   assert.equal(sanitized.outputTokens, 12);
   assert.equal(sanitized.cacheHitRate, null);
 
-  // L1: whitespace around disable sentinel still disables ledger
+  // Whitespace around disable sentinel still disables ledger
   assert.equal(resolveLedgerPath({ CODEX_LEDGER_FILE: " off " }), null);
 });
 
@@ -269,7 +269,7 @@ rl.on("line", (line) => {
     assert.match(summary.result.content[0].text, /Total runs: 2.*avg_cache_hit=20\.0%.*low_cache_warnings=1/);
     assert.match(summary.result.content[0].text, /Key pool health:/);
 
-    // L2: invalid string limit defaults safely; 0 returns totals without recent lines
+    // Invalid string limit defaults safely; 0 returns totals without recent lines
     const badLimit = await summarizeLedger("invalid", { CODEX_LEDGER_FILE: ledgerPath });
     assert.match(badLimit, /Recent 2 run\(s\):/);
     const zeroLimit = await summarizeLedger(0, { CODEX_LEDGER_FILE: ledgerPath });

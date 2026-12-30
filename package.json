@@ -1,11 +1,20 @@
 {
   "name": "antigravity-codex-subagent",
   "mcpName": "io.github.theaug1308/antigravity-codex-subagent",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Antigravity plugin & MCP bridge over codex app-server to orchestrate subagents running third-party models on any OpenAI-compatible provider.",
+  "author": "theaug1308",
+  "homepage": "https://github.com/theaug1308/antigravity-codex-subagent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/theaug1308/antigravity-codex-subagent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/theaug1308/antigravity-codex-subagent/issues"
+  },
   "type": "module",
   "bin": {
-    "antigravity-codex-subagent": "./src/server.mjs"
+    "antigravity-codex-subagent": "src/server.mjs"
   },
   "main": "./src/server.mjs",
   "files": [

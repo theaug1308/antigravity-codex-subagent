@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { clampTimeout, CodexAppServer, createMcpHandler, runDoctor, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
+import { clampTimeout, CodexAppServer, createMcpHandler, isDirectEntrypoint, runDoctor, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
 import { ProviderRouter, classifyError } from "../src/providers.mjs";
 
 const SERVER_PATH = resolve(fileURLToPath(new URL(".", import.meta.url)), "../src/server.mjs");
@@ -63,7 +63,7 @@ rl.on("line", (line) => {
       return;
     }
     if (text === "MALFORMED_REQ") {
-      // Non-string method must not crash bridge (L3)
+      // Non-string method must not crash bridge
       send({ id: 9002, method: 12345, params: {} });
       send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text: "survived" } } });
       send({ method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", items: [] } } });
@@ -117,7 +117,7 @@ rl.on("line", (line) => {
 
   try {
     const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "0.3.0");
+    assert.equal(init.result.serverInfo.version, "0.3.1");
     assert.deepEqual(init.result.capabilities.resources, {});
 
     const list = await rpc(2, "tools/list");
@@ -141,12 +141,12 @@ rl.on("line", (line) => {
     const t3 = await rpc(5, "tools/call", { name: "codex_exec", arguments: { prompt: "third", thread_id: "thread_1" } });
     assert.match(t3.result.content[0].text, /turns=3:first\|ASK_APPROVAL\|third/);
 
-    // L3: non-string server request method does not crash bridge
+    // Non-string server request method does not crash bridge
     const t4 = await rpc(6, "tools/call", { name: "codex_exec", arguments: { prompt: "MALFORMED_REQ", thread_id: "thread_1" } });
     assert.equal(t4.result.isError, false);
     assert.match(t4.result.content[0].text, /survived/);
 
-    // M1: interrupted status must reject as error
+    // Interrupted status must reject as error
     const intr = await rpc(7, "tools/call", { name: "codex_exec", arguments: { prompt: "INTERRUPTED", cwd: tempDir } });
     assert.equal(intr.result.isError, true);
     assert.match(intr.result.content[0].text, /interrupted/i);
@@ -185,7 +185,7 @@ rl.on("line", (line) => {
   }
 });
 
-test("runTurn bounds slow startRpc timeout, interrupts late turn, avoids unhandled rejection, and rejects overlapping turns (H1/H2/H3)", async () => {
+test("runTurn bounds slow startRpc timeout, interrupts late turn, avoids unhandled rejection, and rejects overlapping turns", async () => {
   const server = new CodexAppServer({ CODEX_LEDGER_FILE: "off" });
   const interrupts = [];
   server.rpc = async (method, params) => {
@@ -200,13 +200,13 @@ test("runTurn bounds slow startRpc timeout, interrupts late turn, avoids unhandl
     40,
   );
 
-  // Overlapping turn on same thread must reject without clobbering tracker (H3)
+  // Overlapping turn on same thread must reject without clobbering tracker
   await assert.rejects(
     () => server.runTurn("thr_slow", async () => ({ turn: { id: "t_dup" } }), 100),
     /already has an active turn/,
   );
 
-  // Timeout fires even while startRpc is still pending (H1/H2)
+  // Timeout fires even while startRpc is still pending
   await assert.rejects(timedOutPromise, (err) => {
     assert.match(err.message, /timed out after 40ms/);
     assert.equal(err.ambiguous, true);
@@ -220,7 +220,7 @@ test("runTurn bounds slow startRpc timeout, interrupts late turn, avoids unhandl
   assert.equal(server.turns.size, 0);
 });
 
-test("codex_review mode=diff sends git diff via turn/start and cleans up ephemeral threadMeta (M3)", async () => {
+test("codex_review mode=diff sends git diff via turn/start and cleans up ephemeral threadMeta", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "codex-diff-review-"));
   const mockPath = join(tempDir, "mock-diff-server.mjs");
 
@@ -346,4 +346,140 @@ test("runDoctor reports env vars strictly as set/missing (never values or length
   assert.match(res.output, /ABSENT_KEY=missing/);
   assert.ok(!res.output.includes(secretVal), "doctor must never leak secret values");
   assert.ok(!res.output.includes(`len=${secretVal.length}`), "doctor must not print key length");
+});
+
+test("codex_review resolves reviewMode per fallback provider when primary fails with 503", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-review-fb-"));
+  const mockPath = join(tempDir, "mock-review-fb.mjs");
+
+  execFileSync("git", ["init", "-b", "main"], { cwd: tempDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: tempDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tempDir });
+  await writeFile(join(tempDir, "mod.js"), "export const v = 1;\n", "utf8");
+  execFileSync("git", ["add", "mod.js"], { cwd: tempDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: tempDir });
+  await writeFile(join(tempDir, "mod.js"), "export const v = 2;\n", "utf8");
+
+  const mockScript = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+const providers = new Map();
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  } else if (msg.method === "thread/start") {
+    const id = "thr_" + (++seq);
+    providers.set(id, msg.params.model);
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "review/start") {
+    const turnId = "turn_" + (++seq);
+    send({ id: msg.id, result: { reviewThreadId: msg.params.threadId, turn: { id: turnId, status: "inProgress" } } });
+    send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: turnId, status: "failed", error: { message: "503 Service Unavailable" } } } });
+  } else if (msg.method === "turn/start") {
+    const turnId = "turn_" + (++seq);
+    const hasDiff = msg.params.input[0].text.includes("export const v = 2;");
+    const model = providers.get(msg.params.threadId);
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId, item: { type: "agentMessage", text: "fb_diff=" + hasDiff + "|model=" + model } } });
+    send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "primary",
+      fallbackOrder: ["primary", "fallback"],
+      providers: {
+        primary: {
+          name: "PrimaryNative",
+          baseUrl: "https://p.example.com/v1",
+          wireApi: "responses",
+          reviewMode: "native",
+          model: "m-native",
+          keyEnv: "P_KEY",
+        },
+        fallback: {
+          name: "FallbackDiff",
+          baseUrl: "https://f.example.com/v1",
+          wireApi: "chat",
+          reviewMode: "diff",
+          model: "m-diff",
+          keyEnv: "F_KEY",
+        },
+      },
+    }),
+    P_KEY: "secret_p_123",
+    F_KEY: "secret_f_456",
+  });
+
+  try {
+    const res = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_review", arguments: { cwd: tempDir, uncommitted: true } },
+    });
+    assert.equal(res.result.isError, false);
+    const text = res.result.content[0].text;
+    assert.match(text, /\[Routing Notice\].*FallbackDiff/);
+    assert.match(text, /fb_diff=true\|model=m-diff/);
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI supports --version, --help, and symlinked bin execution", async () => {
+  const pkg = JSON.parse(await readFile(resolve(SERVER_PATH, "../../package.json"), "utf8"));
+
+  const verOut = execFileSync(process.execPath, [SERVER_PATH, "--version"], { encoding: "utf8" });
+  assert.equal(verOut.trim(), pkg.version);
+
+  const helpOut = execFileSync(process.execPath, [SERVER_PATH, "--help"], { encoding: "utf8" });
+  assert.match(helpOut, /--doctor/);
+  assert.match(helpOut, /--version/);
+
+  assert.equal(isDirectEntrypoint(pathToFileURL(SERVER_PATH).href, SERVER_PATH), true);
+  assert.equal(isDirectEntrypoint(pathToFileURL(SERVER_PATH).href, undefined), false);
+
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-symlink-"));
+  const linkPath = join(tempDir, "antigravity-codex-subagent");
+  try {
+    await symlink(SERVER_PATH, linkPath);
+    assert.equal(isDirectEntrypoint(pathToFileURL(SERVER_PATH).href, linkPath), true);
+    const symOut = execFileSync(process.execPath, [linkPath, "--version"], { encoding: "utf8" });
+    assert.equal(symOut.trim(), pkg.version);
+  } catch (err) {
+    // Unprivileged Windows environments disallow file symlinks (EPERM); Linux/macOS CI exercises the real symlink.
+    if (process.platform !== "win32" || err?.code !== "EPERM") throw err;
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("version and package metadata stay synchronized across manifests and source", async () => {
+  const root = resolve(SERVER_PATH, "../..");
+  const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  const plugin = JSON.parse(await readFile(join(root, "plugin.json"), "utf8"));
+  const serverJson = JSON.parse(await readFile(join(root, "server.json"), "utf8"));
+  const serverSrc = await readFile(join(root, "src/server.mjs"), "utf8");
+  const usageHtml = await readFile(join(root, "src/usage-app.html"), "utf8");
+
+  assert.equal(plugin.version, pkg.version);
+  assert.equal(serverJson.version, pkg.version);
+  assert.equal(serverJson.name, pkg.mcpName);
+  assert.equal(serverJson.packages[0].version, pkg.version);
+  assert.equal(serverJson.packages[0].runtimeHint, "npx");
+  assert.match(serverSrc, new RegExp(`const SERVER_VERSION = "${pkg.version.replaceAll(".", "\\.")}";`));
+  assert.match(usageHtml, new RegExp(`version: "${pkg.version.replaceAll(".", "\\.")}"`));
 });

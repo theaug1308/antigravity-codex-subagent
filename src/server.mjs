@@ -2,7 +2,7 @@
 // antigravity-codex-subagent: zero-dep MCP stdio <-> `codex app-server --stdio` bridge.
 
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,7 +24,7 @@ import { ProviderRouter } from "./providers.mjs";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "antigravity-codex-subagent";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.3.1";
 const USAGE_APP_URI = "ui://codex-subagent/usage.html";
 const USAGE_APP_MIME = "text/html;profile=mcp-app";
 const USAGE_APP_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "usage-app.html");
@@ -265,7 +265,7 @@ function makeAmbiguousError(message) {
   return err;
 }
 
-// ponytail: single shared `codex app-server --stdio` child per MCP host; pool per workspace only if heavy parallel load requires it.
+// Single shared `codex app-server --stdio` child per MCP host.
 export class CodexAppServer {
   constructor(env = process.env, router = ProviderRouter.fromEnvironment(env)) {
     this.env = env;
@@ -656,19 +656,19 @@ export class CodexAppServer {
 
   async review(rawArgs) {
     const cfg = validateReviewArgs(rawArgs, this.env);
-    const reviewMode = this.router.resolveReviewMode(cfg.provider, cfg.mode, this.env);
-    const diffPrompt =
-      reviewMode === "diff"
-        ? await collectGitReviewPrompt(cfg.cwd, cfg.target, cfg.extraPrompt)
-        : null;
-
     await this.ensureStarted();
     const effectiveModel = cfg.model ?? this.env.CODEX_DEFAULT_MODEL ?? null;
+    let cachedDiffPrompt = null;
 
     const { text, tokenUsage, compacted, notices, providerMeta } = await this.router.execute(
       cfg.provider,
       effectiveModel,
-      async ({ threadOverride }) => {
+      async ({ threadOverride, providerMeta: meta }) => {
+        const reviewMode = this.router.resolveReviewMode(meta?.id ?? cfg.provider, cfg.mode, this.env);
+        const diffPrompt =
+          reviewMode === "diff"
+            ? (cachedDiffPrompt ??= await collectGitReviewPrompt(cfg.cwd, cfg.target, cfg.extraPrompt))
+            : null;
         const res = await this.rpc("thread/start", {
           cwd: cfg.cwd,
           sandbox: "read-only",
@@ -895,8 +895,35 @@ export function createMcpHandler(env = process.env) {
   return { handle, close: () => backend.close() };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  if (process.argv.includes("--doctor")) {
+const HELP_TEXT = `${SERVER_NAME} v${SERVER_VERSION}
+Zero-dependency MCP stdio bridge over \`codex app-server --stdio\`.
+
+Usage:
+  antigravity-codex-subagent            Start the MCP stdio server
+  antigravity-codex-subagent --doctor   Run offline configuration diagnostics
+  antigravity-codex-subagent --version  Print server version
+  antigravity-codex-subagent --help     Show this help message
+`;
+
+export function isDirectEntrypoint(metaUrl = import.meta.url, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const toReal = (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  return pathToFileURL(toReal(fileURLToPath(metaUrl))).href === pathToFileURL(toReal(argv1)).href;
+}
+
+if (isDirectEntrypoint()) {
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
+    process.stdout.write(HELP_TEXT);
+  } else if (cliArgs.includes("--version") || cliArgs.includes("-v")) {
+    process.stdout.write(`${SERVER_VERSION}\n`);
+  } else if (cliArgs.includes("--doctor")) {
     const res = await runDoctor(process.env);
     process.stdout.write(`${res.output}\n`);
     process.exitCode = res.ok ? 0 : 1;

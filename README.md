@@ -4,12 +4,12 @@ Three tools. Zero dependencies. Rate-limit-aware Codex execution with transparen
 
 [![CI](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/antigravity-codex-subagent.svg)](https://www.npmjs.com/package/antigravity-codex-subagent)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js >= 20](https://img.shields.io/badge/Node.js-20%2B-339933)](package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/LICENSE)
+[![Node.js >= 20](https://img.shields.io/badge/Node.js-20%2B-339933)](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/package.json)
 [![On MCP Radar](https://mcp.liqiwa.com/badge.svg)](https://mcp.liqiwa.com/s/theaug1308--antigravity-codex-subagent.html)
 
 <p align="center">
-  <img src="assets/demo.gif" alt="Demo: Gemini orchestrating a fixer subagent, running npm test, and reviewing the diff with codex_review" width="900">
+  <img src="https://raw.githubusercontent.com/theaug1308/antigravity-codex-subagent/main/assets/demo.gif" alt="Demo: Gemini orchestrating a fixer subagent, running npm test, and reviewing the diff with codex_review" width="900">
 </p>
 
 *Recorded output replay from a real bug-fix run against an OpenAI-compatible provider (checkout location and provider endpoint redacted).*
@@ -30,14 +30,28 @@ flowchart LR
     Server --> Ledger["JSONL Cost Ledger"]
 ```
 
-## 30-Second Install
+## Quick Start
 
 ### Prerequisites
 - **Node.js 20+**
 - **OpenAI Codex CLI** installed (`codex --version`)
 - Verified with **codex-cli 0.180.0** on Node.js 24 (CI covers Node 20 & 22 on Ubuntu, macOS Intel, and Windows with mocks). Note that `codex app-server` is currently marked experimental upstream, so future Codex CLI updates may change protocol details.
 
-### Install via npm (any MCP host)
+### Option A: Install as an Antigravity Plugin (Recommended)
+
+Clone directly into your Antigravity plugins folder (`${PLUGIN_ROOT}` in [mcp_config.json](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/mcp_config.json) resolves automatically — no `npm install` or path editing required). This gives you the full plugin experience: always-on orchestration rule, orchestrator skill, and the interactive **Codex Usage** panel.
+
+```sh
+# macOS / Linux
+git clone https://github.com/theaug1308/antigravity-codex-subagent.git ~/.gemini/config/plugins/antigravity-codex-subagent
+```
+
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/theaug1308/antigravity-codex-subagent.git "$HOME\.gemini\config\plugins\antigravity-codex-subagent"
+```
+
+### Option B: Install via npm (`npx`) for Any MCP Host
 
 Run a quick offline check:
 
@@ -58,75 +72,10 @@ Add the server to your MCP host config:
 }
 ```
 
-The Codex CLI prerequisite still applies; the Antigravity plugin install (clone below) remains the full-featured path with the bundled always-on rule, orchestrator skill, and usage dashboard entrypoints.
+The Codex CLI prerequisite still applies. Listed on the official MCP Registry as [`io.github.theaug1308/antigravity-codex-subagent`](https://registry.modelcontextprotocol.io/v0/servers?search=antigravity-codex-subagent).
 
-Listed on the official MCP Registry as [`io.github.theaug1308/antigravity-codex-subagent`](https://registry.modelcontextprotocol.io/v0/servers?search=antigravity-codex-subagent).
-
-### 1. Install as an Antigravity Plugin (Recommended)
-
-Clone directly into your Antigravity plugins folder (`${PLUGIN_ROOT}` in [mcp_config.json](mcp_config.json) resolves automatically — no `npm install` or path editing required):
-
-```sh
-# macOS / Linux
-git clone https://github.com/theaug1308/antigravity-codex-subagent.git ~/.gemini/config/plugins/antigravity-codex-subagent
-```
-
-```powershell
-# Windows (PowerShell)
-git clone https://github.com/theaug1308/antigravity-codex-subagent.git "$HOME\.gemini\config\plugins\antigravity-codex-subagent"
-```
-
-### 2. Configure Provider Profiles (Optional)
-
-If you skip `providers.json`, the bridge uses your existing `~/.codex/config.toml`. To enable multi-provider profiles, key rotation, and fallback:
-
-1. Copy [providers.example.json](providers.example.json) to `providers.json` in the plugin folder (or point `CODEX_PROVIDERS_FILE` to it).
-2. Set your API keys **only as environment variables** (hardcoded keys in `providers.json` are rejected at startup and never written to logs or files):
-
-```json
-{
-  "defaultProvider": "openai-responses",
-  "fallbackOrder": ["openai-responses", "deepseek", "openrouter-claude"],
-  "providers": {
-    "openai-responses": {
-      "name": "Primary Responses Provider",
-      "baseUrl": "https://api.example.com/v1",
-      "wireApi": "responses",
-      "model": "gpt-5-codex",
-      "keyEnv": ["PRIMARY_API_KEY_1", "PRIMARY_API_KEY_2"]
-    },
-    "deepseek": {
-      "name": "DeepSeek",
-      "baseUrl": "https://api.deepseek.com/v1",
-      "wireApi": "chat",
-      "model": "deepseek-chat",
-      "keyEnv": "DEEPSEEK_API_KEY"
-    },
-    "openrouter-claude": {
-      "name": "OpenRouter (Claude)",
-      "baseUrl": "https://openrouter.ai/api/v1",
-      "wireApi": "chat",
-      "model": "anthropic/claude-sonnet-4",
-      "keyEnv": "OPENROUTER_API_KEY"
-    }
-  }
-}
-```
-
-Switching your active provider is a single-field change (`"defaultProvider"` or `CODEX_PROVIDER=deepseek`).
-
-- **429 rate-limit rotation:** If `PRIMARY_API_KEY_1` returns `429`, the router automatically rotates to `PRIMARY_API_KEY_2` and prints a visible `[Routing Notice]`.
-- **503 / timeout fallback:** If the primary provider returns `503` or times out, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
-- **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If your provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` directly via `turn/start`.
-
-### Using with 9Router or CC Switch
-
-- **9Router:** In `providers.json`, set `"baseUrl": "http://localhost:20128/v1"`, `"wireApi": "chat"`, `"reviewMode": "diff"`, and `"keyEnv": "NINEROUTER_API_KEY"`. Set `"model"` to your configured model or combo name.
-- **CC Switch:** Omit `providers.json` to automatically inherit the provider CC Switch writes to `~/.codex/config.toml`. For multi-key 429 cooldown and fallback, point `providers.json` directly at your OpenAI-compatible endpoints.
-
-Both setups still require the `codex` CLI as the agent runtime. Models must support tool or function calling for `workspace-write` tasks.
-
-### Standalone MCP Configuration (Non-Plugin Hosts)
+<details>
+<summary>Running from a local clone without <code>npx</code></summary>
 
 ```json
 {
@@ -143,6 +92,64 @@ Both setups still require the `codex` CLI as the agent runtime. Models must supp
 }
 ```
 
+</details>
+
+### Configure Provider Profiles (Optional)
+
+If you skip `providers.json`, the bridge uses your existing `~/.codex/config.toml`. To enable multi-provider profiles, key rotation, optional pricing, and fallback:
+
+1. Copy [providers.example.json](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/providers.example.json) to `providers.json` in the plugin folder (or point `CODEX_PROVIDERS_FILE` to it).
+2. Set your API keys **only as environment variables** (hardcoded keys in `providers.json` are rejected at startup and never written to logs or files):
+
+```json
+{
+  "defaultProvider": "openai-compatible",
+  "fallbackOrder": ["openai-compatible", "deepseek", "openrouter"],
+  "providers": {
+    "openai-compatible": {
+      "name": "Primary OpenAI-Compatible",
+      "baseUrl": "https://api.example.com/v1",
+      "wireApi": "responses",
+      "reviewMode": "native",
+      "model": "gpt-5-codex",
+      "keyEnv": ["PRIMARY_API_KEY_1", "PRIMARY_API_KEY_2"]
+    },
+    "deepseek": {
+      "name": "DeepSeek Official",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "wireApi": "chat",
+      "model": "deepseek-chat",
+      "keyEnv": "DEEPSEEK_API_KEY",
+      "pricing": {
+        "inputPer1M": 0.27,
+        "cachedInputPer1M": 0.07,
+        "outputPer1M": 1.1
+      }
+    },
+    "openrouter": {
+      "name": "OpenRouter",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "wireApi": "chat",
+      "model": "anthropic/claude-sonnet-4",
+      "keyEnv": "OPENROUTER_API_KEY"
+    }
+  }
+}
+```
+
+Switching your active provider is a single-field change (`"defaultProvider"` or `CODEX_PROVIDER=deepseek`).
+
+- **429 rate-limit rotation:** If `PRIMARY_API_KEY_1` returns `429`, the router automatically rotates to `PRIMARY_API_KEY_2` and prints a visible `[Routing Notice]`.
+- **503 / timeout fallback:** If the primary provider returns `503` or times out, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
+- **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If a provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` directly via `turn/start`.
+
+### Using with 9Router or CC Switch
+
+- **9Router:** In `providers.json`, set `"baseUrl": "http://localhost:20128/v1"`, `"wireApi": "chat"`, `"reviewMode": "diff"`, and `"keyEnv": "NINEROUTER_API_KEY"`. Set `"model"` to your configured model or combo name.
+- **CC Switch:** Omit `providers.json` to automatically inherit the provider CC Switch writes to `~/.codex/config.toml`. For multi-key 429 cooldown and fallback, point `providers.json` directly at your OpenAI-compatible endpoints.
+
+Both setups still require the `codex` CLI as the agent runtime. Models must support tool or function calling for `workspace-write` tasks.
+
 ## Role-Based Effort & Cost Ledger
 
 The primary Antigravity model only needs to specify a `role` on `codex_exec`:
@@ -156,7 +163,7 @@ The primary Antigravity model only needs to specify a `role` on `codex_exec`:
 
 Every completed turn appends a secret-free JSONL entry (timestamp, provider, model, role, effort, cached/uncached input tokens, output tokens, cache hit rate) to `CODEX_LEDGER_FILE` (default: `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl`).
 
-## v0.2.0 features
+## Features
 
 ### Per-key cooldown
 
@@ -168,29 +175,29 @@ Provider profiles can set optional `pricing` rates per million tokens with `inpu
 
 ### Cache diagnostics
 
-Set `CODEX_CACHE_WARN_THRESHOLD` to tune the cache-hit threshold (default `0.55`). The first observation is labeled `baseline`. Subsequent observations below the threshold can surface a `[Cache Warning]`.
+Set `CODEX_CACHE_WARN_THRESHOLD` to tune the cache-hit threshold (default `0.55`). The first observation on a thread is labeled `baseline`. Subsequent observations below the threshold surface a `[Cache Warning]`.
 
 ### Ledger and key-pool health
 
 Call `codex_ledger` for aggregate usage, recent runs, and key-pool health. Pass `format: "json"` for machine-readable output.
 
-### Interactive Usage Dashboard (v0.3.0)
+### Interactive Usage Dashboard
 
 <p align="center">
-  <img src="assets/usage-dashboard.png" alt="Live Codex Subagent Usage dashboard rendered inside Antigravity" width="900">
+  <img src="https://raw.githubusercontent.com/theaug1308/antigravity-codex-subagent/main/assets/usage-dashboard.png" alt="Live Codex Subagent Usage dashboard rendered inside Antigravity" width="900">
 </p>
 
 In Antigravity, `codex_ledger` also ships a zero-dependency **MCP App Usage Panel** at `ui://codex-subagent/usage.html`, available inline, in the side pane `+` menu as **Codex Usage**, or full-page from the sidebar.
-It includes KPI cards, a stacked token bar chart, a cache-hit trend chart with threshold line, key-pool health chips, a recent runs table, and a live Refresh button.
+It includes KPI cards, a stacked token bar chart, a cache-hit trend chart with threshold line, key-pool health chips, a recent runs table, a visibility-aware 5-second `Auto` refresh toggle, and a manual Refresh button.
 Non-UI MCP hosts continue to receive plain text or JSON.
 
-### Offline diagnostics
+### Offline diagnostics & CLI flags
 
-Run `node src/server.mjs --doctor` to check the configuration offline. It reports environment variables strictly as `set` or `missing`.
+Run `npx -y antigravity-codex-subagent --doctor` (or `node src/server.mjs --doctor`) to check the configuration offline. It reports environment variables strictly as `set` or `missing`. `--version` and `--help` are also supported.
 
 ## Demo: Gemini Orchestrating a Subagent Bug Fix
 
-Below is a **real captured run** (checkout location redacted; run against an OpenAI-compatible provider via `codex app-server --stdio`):
+Below is a **real captured run** (checkout location redacted; run against an OpenAI-compatible provider via `codex app-server --stdio`; captured on v0.1.0 before v0.2.0 labeled first turns as `baseline` without `[Cache Warning]`):
 
 > **User:** *"Fix the `TypeError` in `src/auth.js` when the Authorization header is missing, run tests, and review the diff."*
 
@@ -277,6 +284,6 @@ All tests run locally and in GitHub Actions (Windows, macOS, Linux on Node 20 & 
 
 ## License
 
-[Changelog](CHANGELOG.md) · [Security policy](SECURITY.md)
+[Changelog](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/CHANGELOG.md) · [Contributing](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/CONTRIBUTING.md) · [Security policy](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/SECURITY.md)
 
-[MIT](LICENSE)
+[MIT](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/LICENSE)

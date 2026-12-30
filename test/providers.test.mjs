@@ -7,7 +7,7 @@ import test from "node:test";
 import { classifyError, ProviderRouter } from "../src/providers.mjs";
 import { createMcpHandler } from "../src/server.mjs";
 
-test("ProviderRouter enforces env-only secrets, rejects hardcoded keys, and fails on missing CODEX_PROVIDERS_FILE (M8)", () => {
+test("ProviderRouter enforces env-only secrets, rejects hardcoded keys, and fails on missing CODEX_PROVIDERS_FILE", () => {
   assert.throws(
     () =>
       new ProviderRouter(
@@ -51,7 +51,7 @@ test("ProviderRouter enforces env-only secrets, rejects hardcoded keys, and fail
   );
 });
 
-test("classifyError avoids false positives on validation/config messages (M7)", () => {
+test("classifyError avoids false positives on validation/config messages", () => {
   assert.equal(classifyError("Invalid timeout configuration"), "fatal");
   assert.equal(classifyError("Unknown quota parameter"), "fatal");
   assert.equal(classifyError("Expected 500 characters"), "fatal");
@@ -65,7 +65,7 @@ test("classifyError avoids false positives on validation/config messages (M7)", 
   assert.equal(classifyError({ code: "ECONNRESET", message: "reset" }), "provider_down");
 });
 
-test("single-value normalization and collision-free synthetic env names across hyphen/underscore IDs (M5/M6)", () => {
+test("single-value normalization and collision-free synthetic env names across hyphen/underscore IDs", () => {
   const router = new ProviderRouter(
     {
       providers: {
@@ -83,7 +83,7 @@ test("single-value normalization and collision-free synthetic env names across h
   assert.equal(router.childEnv[slotB], "secret_beta_val");
 });
 
-test("stale concurrent success does not overwrite newer key rotation (M4) and ambiguous workspace-write failure skips replay (H5)", async () => {
+test("stale concurrent success does not overwrite newer key rotation and ambiguous workspace-write failure skips replay", async () => {
   const router = new ProviderRouter(
     {
       defaultProvider: "p",
@@ -115,7 +115,7 @@ test("stale concurrent success does not overwrite newer key rotation (M4) and am
   await slowReq;
   assert.equal(router.getActiveSlotIdx("p"), 1, "stale slot-0 completion must not revert slot 1");
 
-  // H5: ambiguous timeout with allowAmbiguousFallback=false must NOT hit fallback provider
+  // Ambiguous timeout with allowAmbiguousFallback=false must NOT hit fallback provider
   const seenProviders = [];
   await assert.rejects(
     () =>
@@ -135,7 +135,7 @@ test("stale concurrent success does not overwrite newer key rotation (M4) and am
   assert.deepEqual(seenProviders, ["p"]);
 });
 
-test("429 rotates key, 503 switches fallback visibly, thread reuse rejects changed provider (H4), and secrets never leak", async () => {
+test("429 rotates key, 503 switches fallback visibly, thread reuse rejects changed provider, and secrets never leak", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "codex-prov-test-"));
   const mockPath = join(tempDir, "mock-provider-server.mjs");
 
@@ -232,7 +232,7 @@ rl.on("line", (line) => {
 
     const thrId = out1.match(/\[thread_id: ([^\]]+)\]/)[1];
 
-    // H4: reusing thrId while explicitly switching provider to beta starts a fresh thread with notice
+    // Reusing thrId while explicitly switching provider to beta starts a fresh thread with notice
     const switched = await handler.handle({
       jsonrpc: "2.0",
       id: 2,
