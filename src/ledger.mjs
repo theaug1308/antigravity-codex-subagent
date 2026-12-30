@@ -251,10 +251,8 @@ export async function summarizeLedgerData(limit = 20, env = process.env, options
   };
 }
 
-export async function summarizeLedger(limit = 20, env = process.env, options = {}) {
-  const format = options.format === "json" ? "json" : "text";
-  const { ledgerPath, disabled, totals, poolHealth, recent } = await summarizeLedgerData(limit, env, options);
-
+export function formatLedgerSummary(data, format = "text") {
+  const { ledgerPath, disabled, totals, poolHealth, recent } = data;
   if (format === "json") {
     return JSON.stringify({ ledgerPath, disabled, totals, poolHealth, recent }, null, 2);
   }
@@ -287,4 +285,10 @@ export async function summarizeLedger(limit = 20, env = process.env, options = {
   if (poolLines.length) out.push("", ...poolLines);
   if (recent.length) out.push("", `Recent ${recent.length} run(s):`, ...recentLines);
   return out.join("\n");
+}
+
+export async function summarizeLedger(limit = 20, env = process.env, options = {}) {
+  const format = options.format === "json" ? "json" : "text";
+  const data = await summarizeLedgerData(limit, env, options);
+  return formatLedgerSummary(data, format);
 }

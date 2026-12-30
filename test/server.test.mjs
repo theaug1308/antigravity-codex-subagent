@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { clampTimeout, CodexAppServer, createMcpHandler, isDirectEntrypoint, runDoctor, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
+import { clampTimeout, CodexAppServer, createMcpHandler, isDirectEntrypoint, resolveCodexSpawn, runDoctor, TOOLS, validateExecArgs, validateReviewArgs } from "../src/server.mjs";
 import { ProviderRouter, classifyError } from "../src/providers.mjs";
 
 const SERVER_PATH = resolve(fileURLToPath(new URL(".", import.meta.url)), "../src/server.mjs");
@@ -482,4 +482,442 @@ test("version and package metadata stay synchronized across manifests and source
   assert.equal(serverJson.packages[0].runtimeHint, "npx");
   assert.match(serverSrc, new RegExp(`const SERVER_VERSION = "${pkg.version.replaceAll(".", "\\.")}";`));
   assert.match(usageHtml, new RegExp(`version: "${pkg.version.replaceAll(".", "\\.")}"`));
+  assert.match(usageHtml, /Content-Security-Policy/);
+  assert.match(usageHtml, /REFRESH_TIMEOUT_MS/);
+});
+
+test("mid-turn app-server crash respawns cleanly on read-only fallback and aborts fallback on workspace-write", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-crash-respawn-"));
+  const mockPath = join(tempDir, "mock-crash.mjs");
+  const flagPath = join(tempDir, "crashed-once");
+
+  const mockScript = `
+import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  else if (msg.method === "thread/start") send({ id: msg.id, result: { thread: { id: "thr_" + (++seq) } } });
+  else if (msg.method === "turn/start") {
+    const turnId = "turn_" + (++seq);
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    if (msg.params.input[0].text === "CRASH_ONCE" && !existsSync(${JSON.stringify(flagPath)})) {
+      writeFileSync(${JSON.stringify(flagPath)}, "1");
+      process.stderr.write("fatal panic: simulated upstream crash\\n");
+      process.exit(1);
+    }
+    send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId, item: { type: "agentMessage", text: "recovered:" + msg.params.model } } });
+    send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p1",
+      fallbackOrder: ["p1", "p2"],
+      providers: {
+        p1: { name: "Primary", baseUrl: "https://p1.example.com/v1", wireApi: "responses", model: "m1", keyEnv: "K1" },
+        p2: { name: "Fallback", baseUrl: "https://p2.example.com/v1", wireApi: "chat", model: "m2", keyEnv: "K2" },
+      },
+    }),
+    K1: "secret_k1_aaa",
+    K2: "secret_k2_bbb",
+  });
+
+  try {
+    const res = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "CRASH_ONCE", sandbox: "read-only", cwd: tempDir } },
+    });
+    assert.equal(res.result.isError, false);
+    assert.match(res.result.content[0].text, /recovered:m2/);
+    assert.match(res.result.content[0].text, /simulated upstream crash/);
+    assert.match(res.result.content[0].text, /switched to fallback provider "Fallback"/);
+
+    // Reset flag and verify workspace-write does NOT replay after crash, then next call still respawns cleanly
+    await rm(flagPath, { force: true });
+    const ww = await handler.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "CRASH_ONCE", sandbox: "workspace-write", cwd: tempDir } },
+    });
+    assert.equal(ww.result.isError, true);
+    assert.match(ww.result.content[0].text, /ambiguous/i);
+
+    const next = await handler.handle({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "OK_NOW", sandbox: "read-only", cwd: tempDir } },
+    });
+    assert.equal(next.result.isError, false);
+    assert.match(next.result.content[0].text, /recovered:m1/);
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("thread_id reuse enforces sandboxPolicy on turn/start, ignores stale post-timeout events, and pins recovered key slots", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-sandbox-reuse-"));
+  const mockPath = join(tempDir, "mock-sandbox.mjs");
+
+  const mockScript = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  else if (msg.method === "thread/start") {
+    send({ id: msg.id, result: { thread: { id: "thr_" + (++seq) } } });
+  } else if (msg.method === "turn/start") {
+    const turnId = "turn_" + (++seq);
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    const policy = msg.params.sandboxPolicy?.type || "none";
+    const model = msg.params.model || "none";
+    send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId, item: { type: "agentMessage", text: "policy=" + policy + "|model=" + model + "|thr=" + msg.params.threadId } } });
+    send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_DEFAULT_MODEL: "should-not-override-profile",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p1",
+      providers: {
+        p1: { name: "P1", baseUrl: "https://p1.example.com/v1", wireApi: "responses", model: "profile-model", keyEnv: "K1" },
+      },
+    }),
+    K1: "secret_k1_1234",
+  });
+
+  try {
+    const t1 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "edit", sandbox: "workspace-write", cwd: tempDir } },
+    });
+    assert.equal(t1.result.isError, false);
+    assert.match(t1.result.content[0].text, /policy=workspaceWrite\|model=profile-model\|thr=thr_1/);
+
+    // Reuse thr_1 with default sandbox ("read-only") -> must send sandboxPolicy: { type: "readOnly" }
+    const t2 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "verify", thread_id: "thr_1" } },
+    });
+    assert.equal(t2.result.isError, false);
+    assert.match(t2.result.content[0].text, /policy=readOnly\|model=profile-model\|thr=thr_1/);
+
+    // End-to-end test: stale turn/completed(interrupted) from timed-out turn_1 must NOT reject turn_2 while turn_2.turnId is null
+    const staleMockPath = join(tempDir, "mock-stale.mjs");
+    await writeFile(
+      staleMockPath,
+      `import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turnSeq = 0;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  else if (msg.method === "thread/start") send({ id: msg.id, result: { thread: { id: "thr_s1" } } });
+  else if (msg.method === "turn/start") {
+    const t = "turn_" + (++turnSeq);
+    if (turnSeq === 1) {
+      send({ id: msg.id, result: { turn: { id: t, status: "inProgress" } } });
+    } else {
+      // Delay turn_2 start response while emitting late interrupted event from turn_1 first!
+      send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "turn_1", status: "interrupted", items: [] } } });
+      setTimeout(() => {
+        send({ id: msg.id, result: { turn: { id: t, status: "inProgress" } } });
+        send({ method: "item/completed", params: { threadId: msg.params.threadId, turnId: t, item: { type: "agentMessage", text: "turn2_clean" } } });
+        send({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: t, status: "completed", items: [] } } });
+      }, 20);
+    }
+  } else if (msg.method === "turn/interrupt") {
+    send({ id: msg.id, result: {} });
+  }
+});`,
+      "utf8",
+    );
+    const server = new CodexAppServer({ CODEX_NODE_SCRIPT: staleMockPath, CODEX_LEDGER_FILE: "off", CODEX_PROVIDERS_FILE: "off" });
+    try {
+      await server.ensureStarted();
+      const { thread } = await server.rpc("thread/start", { cwd: tempDir, sandbox: "read-only" });
+      await assert.rejects(
+        server.runTurn(thread.id, () => server.rpc("turn/start", { threadId: thread.id, input: [{ type: "text", text: "t1" }] }), 40),
+        /timed out/,
+      );
+      const t2Res = await server.runTurn(
+        thread.id,
+        () => server.rpc("turn/start", { threadId: thread.id, input: [{ type: "text", text: "t2" }] }),
+        1000,
+      );
+      assert.equal(t2Res.text, "turn2_clean");
+      assert.ok(server.retiredTurnIds.has("turn_1"));
+    } finally {
+      server.close();
+    }
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("multi-step workspace-write aborts replay after fileChange, handles permissions approval, contextCompaction, and codexErrorInfo", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-multistep-"));
+  const mockPath = join(tempDir, "mock-multistep.mjs");
+
+  const mockScript = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+let permReply = null;
+let permCtx = null;
+let fallbackHits = 0;
+const threadModel = new Map();
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  } else if (msg.method === "thread/start") {
+    const id = "thr_" + (++seq);
+    threadModel.set(id, msg.params.model);
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "turn/start") {
+    const { threadId, input } = msg.params;
+    const text = input[0].text;
+    const model = threadModel.get(threadId);
+    const turnId = "turn_" + (++seq);
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+
+    if (text === "SIDE_EFFECT_THEN_503") {
+      if (model === "m2") fallbackHits += 1;
+      send({ method: "item/completed", params: { threadId, turnId, item: { id: "fc_1", type: "fileChange" } } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: "Reached the retry limit for responses", codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 503 } } } } } });
+      return;
+    }
+    if (text === "CODEX_ERR_429_FB" && model === "m1") {
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: "Reached the retry limit for responses", codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } } } } });
+      return;
+    }
+    if (text === "PERM_AND_COMPACT") {
+      permCtx = { threadId, turnId };
+      send({ id: 7001, method: "item/permissions/requestApproval", params: { threadId, turnId, itemId: "p1", permissions: {} } });
+      return;
+    }
+    send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text: "ok:" + model + "|fbHits=" + fallbackHits } } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  } else if (msg.id === 7001) {
+    permReply = msg.result;
+    const { threadId, turnId } = permCtx;
+    send({ method: "item/completed", params: { threadId, turnId, item: { id: "cc_1", type: "contextCompaction" } } });
+    send({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { last: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 50 }, total: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 50 } } } });
+    send({ method: "thread/tokenUsage/updated", params: { threadId, turnId, tokenUsage: { last: { inputTokens: 1500, cachedInputTokens: 300, outputTokens: 80 }, total: { inputTokens: 2500, cachedInputTokens: 500, outputTokens: 130 } } } });
+    send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text: "perm_keys=" + Object.keys(permReply || {}).join(",") } } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p1",
+      fallbackOrder: ["p1", "p2"],
+      providers: {
+        p1: { name: "P1", baseUrl: "https://p1.example.com/v1", wireApi: "responses", model: "m1", keyEnv: "K1" },
+        p2: { name: "P2", baseUrl: "https://p2.example.com/v1", wireApi: "chat", model: "m2", keyEnv: "K2" },
+      },
+    }),
+    K1: "secret_ms_111",
+    K2: "secret_ms_222",
+  });
+
+  try {
+    // 1. workspace-write with fileChange before 503 must abort automatic fallback replay
+    const r1 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "SIDE_EFFECT_THEN_503", sandbox: "workspace-write", cwd: tempDir } },
+    });
+    assert.equal(r1.result.isError, true);
+    assert.match(r1.result.content[0].text, /ambiguous/i);
+
+    // 2. read-only with codexErrorInfo 429 switches to fallback P2 (and proves P2 wasn't hit in step 1)
+    const r2 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "CODEX_ERR_429_FB", sandbox: "read-only", cwd: tempDir } },
+    });
+    assert.equal(r2.result.isError, false);
+    assert.match(r2.result.content[0].text, /ok:m2\|fbHits=0/);
+
+    // 3. item/permissions/requestApproval gets { permissions: {} } and multi-step total tokens sum to 2500/500/130
+    const r3 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "PERM_AND_COMPACT", provider: "p2", cwd: tempDir } },
+    });
+    assert.equal(r3.result.isError, false);
+    assert.match(r3.result.content[0].text, /perm_keys=permissions/);
+    assert.match(r3.result.content[0].text, /input=2500 \(cached=500, uncached=2000, cache_hit=20\.0%\).*output=130/);
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("codex_review mode=diff includes untracked file contents and staged changes in unborn repos", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-unborn-diff-"));
+  const mockPath = join(tempDir, "mock-unborn.mjs");
+  execFileSync("git", ["init", "-b", "main"], { cwd: tempDir });
+  await writeFile(join(tempDir, "staged.js"), "export const stagedSecretFix = 1;\n", "utf8");
+  execFileSync("git", ["add", "staged.js"], { cwd: tempDir });
+  await writeFile(join(tempDir, "brandnew.js"), "export const untrackedBody = 42;\n", "utf8");
+
+  const mockScript = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  else if (msg.method === "thread/start") send({ id: msg.id, result: { thread: { id: "thr_u" } } });
+  else if (msg.method === "turn/start") {
+    const prompt = msg.params.input[0].text;
+    const ok = prompt.includes("stagedSecretFix = 1") && prompt.includes("untrackedBody = 42");
+    send({ id: msg.id, result: { turn: { id: "turn_u", status: "inProgress" } } });
+    send({ method: "item/completed", params: { threadId: "thr_u", turnId: "turn_u", item: { type: "agentMessage", text: "both=" + ok } } });
+    send({ method: "turn/completed", params: { threadId: "thr_u", turn: { id: "turn_u", status: "completed", items: [] } } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_FILE: "off",
+    CODEX_REVIEW_MODE: "diff",
+  });
+  try {
+    const res = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_review", arguments: { cwd: tempDir, uncommitted: true } },
+    });
+    assert.equal(res.result.isError, false);
+    assert.match(res.result.content[0].text, /^both=true/);
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Windows .cmd shim resolution, unknown CLI flags, non-mutating --doctor, and piped stdin EOF wait for in-flight RPCs", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-cli-edge-"));
+  try {
+    // 1. resolveCodexSpawn wraps .cmd shims on win32 and leaves missing bins untouched for ENOENT
+    const fakeCmd = join(tempDir, "codex.cmd");
+    await writeFile(fakeCmd, "@echo off\r\n", "utf8");
+    const resolved = resolveCodexSpawn("codex", ["app-server", "--stdio"], { PATH: tempDir, PATHEXT: ".EXE;.CMD", ComSpec: "cmd.exe" }, "win32");
+    assert.equal(resolved.cmd, "cmd.exe");
+    assert.equal(resolved.spawnOptions.windowsVerbatimArguments, true);
+    assert.match(resolved.args[3], /codex\.cmd/i);
+
+    const missing = resolveCodexSpawn("definitely-not-there-bin", ["--version"], { PATH: tempDir, PATHEXT: ".EXE;.CMD" }, "win32");
+    assert.equal(missing.cmd, "definitely-not-there-bin");
+
+    // 2. Unknown CLI flags exit with code 2 instead of hanging on stdin
+    let exitStatus = 0;
+    try {
+      execFileSync(process.execPath, [SERVER_PATH, "--docter"], { encoding: "utf8", stdio: "pipe" });
+    } catch (err) {
+      exitStatus = err.status;
+      assert.match(err.stderr.toString(), /Unknown argument/);
+    }
+    assert.equal(exitStatus, 2);
+
+    // 3. --doctor does not create nonexistent ledger parent directories and never leaks raw sk- in keyEnv
+    const nonexistentParent = join(tempDir, "never-created-dir", "ledger.jsonl");
+    const doc = await runDoctor({
+      CODEX_BIN: "missing-cli-9999",
+      CODEX_LEDGER_FILE: nonexistentParent,
+      CODEX_PROVIDERS_JSON: JSON.stringify({
+        providers: { bad: { baseUrl: "https://a.example.com/v1", model: "m", keyEnv: "sk-leaked-secret-999999" } },
+      }),
+    });
+    assert.ok(!doc.output.includes("sk-leaked-secret-999999"));
+    assert.match(doc.output, /\[OK\] ledger:/);
+    await assert.rejects(() => readFile(join(tempDir, "never-created-dir")));
+
+    // 4. Piped stdin EOF waits for in-flight async tool call instead of killing app-server early
+    const mockPath = join(tempDir, "mock-delay.mjs");
+    await writeFile(
+      mockPath,
+      `import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/1.0" } });
+  else if (msg.method === "thread/start") send({ id: msg.id, result: { thread: { id: "thr_d" } } });
+  else if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: "turn_d", status: "inProgress" } } });
+    setTimeout(() => {
+      send({ method: "item/completed", params: { threadId: "thr_d", turnId: "turn_d", item: { type: "agentMessage", text: "finished_after_eof" } } });
+      send({ method: "turn/completed", params: { threadId: "thr_d", turn: { id: "turn_d", status: "completed", items: [] } } });
+    }, 60);
+  }
+});`,
+      "utf8",
+    );
+    const out = execFileSync(process.execPath, [SERVER_PATH], {
+      input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "codex_exec", arguments: { prompt: "hi", cwd: tempDir } } })}\n`,
+      env: { ...process.env, CODEX_NODE_SCRIPT: mockPath, CODEX_LEDGER_FILE: "off", CODEX_PROVIDERS_FILE: "off" },
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(out.trim());
+    assert.equal(parsed.result.isError, false);
+    assert.match(parsed.result.content[0].text, /finished_after_eof/);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });

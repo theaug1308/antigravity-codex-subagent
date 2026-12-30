@@ -7,14 +7,62 @@ import { fileURLToPath } from "node:url";
 const WIRE_APIS = new Set(["responses", "chat"]);
 const REVIEW_MODES = new Set(["native", "diff"]);
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SECRET_ENV_NAME_RE = /(?:^|_)(?:API_KEY|SECRET|TOKEN)$/i;
+const SENSITIVE_QUERY_KEYS = new Set(["api_key", "apikey", "key", "token", "secret", "access_token", "auth"]);
 const FORBIDDEN_SECRET_FIELDS = ["apiKey", "api_key", "key", "secret", "token", "bearer"];
 const DEFAULT_CONFIG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "../providers.json");
+
+const RATE_LIMIT_CODEX_ERRORS = new Set([
+  "rateLimitExceeded",
+  "usageLimitExceeded",
+  "apiKeySpendLimitExceeded",
+]);
+const PROVIDER_DOWN_CODEX_ERRORS = new Set([
+  "serverOverloaded",
+  "internalServerError",
+  "flexUnavailable",
+  "policyCapacityUnavailable",
+]);
+const TRANSPORT_CODEX_ERROR_KEYS = [
+  "responseTooManyFailedAttempts",
+  "responseStreamDisconnected",
+  "responseStreamConnectionFailed",
+  "httpConnectionFailed",
+];
+
+function classifyCodexErrorInfo(info) {
+  if (!info) return null;
+  if (typeof info === "string") {
+    if (RATE_LIMIT_CODEX_ERRORS.has(info)) return "rate_limit";
+    if (PROVIDER_DOWN_CODEX_ERRORS.has(info)) return "provider_down";
+    return null;
+  }
+  if (typeof info !== "object" || Array.isArray(info)) return null;
+  for (const key of TRANSPORT_CODEX_ERROR_KEYS) {
+    const nested = info[key];
+    if (!nested || typeof nested !== "object") continue;
+    const status = Number(nested.httpStatusCode);
+    if (status === 429) return "rate_limit";
+    if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
+    if (nested.httpStatusCode == null) return "provider_down";
+  }
+  for (const value of Object.values(info)) {
+    if (!value || typeof value !== "object") continue;
+    const status = Number(value.httpStatusCode);
+    if (status === 429) return "rate_limit";
+    if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
+  }
+  return null;
+}
 
 export function classifyError(errOrMessage = "") {
   const errObj = errOrMessage && typeof errOrMessage === "object" ? errOrMessage : null;
   const status = Number(errObj?.statusCode ?? errObj?.status ?? errObj?.httpStatusCode);
   if (status === 429) return "rate_limit";
   if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
+
+  const codexKind = classifyCodexErrorInfo(errObj?.codexErrorInfo);
+  if (codexKind) return codexKind;
 
   const code = typeof errObj?.code === "string" ? errObj.code.toUpperCase() : "";
   if (["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"].includes(code)) {
@@ -23,14 +71,14 @@ export function classifyError(errOrMessage = "") {
 
   const message = typeof errOrMessage === "string" ? errOrMessage : errObj?.message || String(errOrMessage);
   if (
-    /\b(?:status|http|code|error)[:\s]+429\b|\b429\s+too many requests\b|\brate[ _-]?limit(?:ed| exceeded)?\b|\btoo many requests\b|\bquota exceeded\b|\binsufficient[_ ]quota\b/i.test(
+    /\b(?:status|http|code|error)[:\s]+429\b|\b429\s+too many requests\b|\brate[ _-]?limit(?:ed| exceeded)?\b|\btoo many requests\b|\bquota exceeded\b|\binsufficient[_ ]quota\b|\busage limit exceeded\b/i.test(
       message,
     )
   ) {
     return "rate_limit";
   }
   if (
-    /\b(?:status|http|code|error)[:\s]+50[0234]\b|\b50[0234]\s+(?:internal server error|bad gateway|service unavailable|gateway timeout)\b|\bservice unavailable\b|\bbad gateway\b|\bgateway timeout\b|\brequest timed out\b|\bturn timed out\b|\boperation timed out\b|\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\b|\bsocket hang up\b|\bfetch failed\b|\bserver overloaded\b|\boverloaded_error\b|\bCodex app-server closed\b/i.test(
+    /\b(?:status|http|code|error)[:\s]+50[0234]\b|\b50[0234]\s+(?:internal server error|bad gateway|service unavailable|gateway timeout)\b|\binternal server error\b|\bservice unavailable\b|\bbad gateway\b|\bgateway timeout\b|\brequest timed out\b|\bturn timed out\b|\boperation timed out\b|\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\b|\bsocket hang up\b|\bfetch failed\b|\bserver overloaded\b|\boverloaded_error\b|\bCodex app-server closed\b/i.test(
       message,
     )
   ) {
@@ -79,8 +127,22 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
 
   const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
   const baseUrl = typeof raw.baseUrl === "string" ? raw.baseUrl.trim() : "";
-  if (!/^https?:\/\/\S+$/i.test(baseUrl)) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(baseUrl);
+  } catch {
     throw new Error(`Provider "${id}" requires a valid http(s) "baseUrl".`);
+  }
+  if ((parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") || /\s/.test(baseUrl)) {
+    throw new Error(`Provider "${id}" requires a valid http(s) "baseUrl".`);
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error(`Provider "${id}" must not embed credentials in "baseUrl". Use "keyEnv" instead.`);
+  }
+  for (const paramKey of parsedUrl.searchParams.keys()) {
+    if (SENSITIVE_QUERY_KEYS.has(paramKey.toLowerCase())) {
+      throw new Error(`Provider "${id}" must not embed credentials in "baseUrl" query parameters. Use "keyEnv" instead.`);
+    }
   }
   const wireApi = raw.wireApi ?? "responses";
   if (!WIRE_APIS.has(wireApi)) {
@@ -103,7 +165,7 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
     const envName = rawEnvName.trim();
     if (!ENV_NAME_RE.test(envName) || /^sk-[A-Za-z0-9_-]{10,}/i.test(envName)) {
       throw new Error(
-        `Provider "${id}" has invalid env var name "${envName}" in "keyEnv". Pass an environment variable name, never a raw key.`,
+        `Provider "${id}" has an invalid env var name in "keyEnv". Pass an environment variable name, never a raw key.`,
       );
     }
     const rawVal = env[envName];
@@ -111,6 +173,9 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
 
     const parts = rawVal.split(",").map((s) => s.trim()).filter(Boolean);
     if (!parts.length) continue;
+
+    // Remove source env var from childEnv so custom non-*KEY* names are never inherited by subagent shells.
+    delete childEnv[envName];
 
     // Always bind normalized secret(s) to collision-free synthetic env vars (safe for Windows case-insensitivity and hyphen/underscore IDs).
     parts.forEach((secret, subIdx) => {
@@ -126,7 +191,29 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
     });
   }
 
-  return { id, name, baseUrl, wireApi, reviewMode, model, envNames, slots, pricing: parsePricing(id, raw.pricing) };
+  return {
+    id,
+    name,
+    baseUrl,
+    baseOrigin: parsedUrl.origin,
+    wireApi,
+    reviewMode,
+    model,
+    envNames,
+    slots,
+    pricing: parsePricing(id, raw.pricing),
+  };
+}
+
+function collectEnvSecrets(env, secrets) {
+  if (!env || typeof env !== "object") return;
+  for (const [k, v] of Object.entries(env)) {
+    if (!SECRET_ENV_NAME_RE.test(k) || typeof v !== "string") continue;
+    for (const part of v.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length >= 8) secrets.add(trimmed);
+    }
+  }
 }
 
 export class ProviderRouter {
@@ -138,10 +225,13 @@ export class ProviderRouter {
     this.jitterRatio = options.jitterRatio ?? 0.1;
     this.childEnv = { ...env };
     this.secrets = new Set();
+    this.endpoints = [];
     this.providers = new Map();
     this.activeKeyIdx = new Map();
     this.keyEpoch = new Map();
     this.enabled = Boolean(rawConfig);
+
+    collectEnvSecrets(env, this.secrets);
 
     if (!rawConfig) {
       this.defaultProvider = null;
@@ -156,10 +246,17 @@ export class ProviderRouter {
     let envSeq = 1;
     const nextEnvSeq = () => envSeq++;
     for (const [id, raw] of Object.entries(entries)) {
-      this.providers.set(id, parseProviderEntry(id, raw, env, this.childEnv, this.secrets, nextEnvSeq));
+      const parsed = parseProviderEntry(id, raw, env, this.childEnv, this.secrets, nextEnvSeq);
+      this.providers.set(id, parsed);
       this.activeKeyIdx.set(id, 0);
       this.keyEpoch.set(id, 0);
+      const trimmedUrl = parsed.baseUrl.replace(/\/+$/, "");
+      if (trimmedUrl) this.endpoints.push({ match: trimmedUrl, label: `[endpoint:${id}]` });
+      if (parsed.baseOrigin && parsed.baseOrigin !== trimmedUrl) {
+        this.endpoints.push({ match: parsed.baseOrigin, label: `[endpoint:${id}]` });
+      }
     }
+    this.endpoints.sort((a, b) => b.match.length - a.match.length);
 
     const requestedDefault = env.CODEX_PROVIDER || rawConfig.defaultProvider || Object.keys(entries)[0];
     if (!this.providers.has(requestedDefault)) {
@@ -211,6 +308,13 @@ export class ProviderRouter {
     for (const secret of this.secrets) {
       if (secret && secret.length >= 6 && out.includes(secret)) {
         out = out.split(secret).join("[REDACTED_KEY]");
+      }
+    }
+    out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, "Bearer [REDACTED_KEY]");
+    out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[REDACTED_KEY]");
+    for (const { match, label } of this.endpoints) {
+      if (match && out.includes(match)) {
+        out = out.split(match).join(label);
       }
     }
     return out;
@@ -298,6 +402,7 @@ export class ProviderRouter {
 
   async execute(preferredProviderId, modelOverride, runAttempt, options = {}) {
     const allowAmbiguousFallback = options.allowAmbiguousFallback !== false;
+    const preferredSlotIdx = Number.isInteger(options.preferredSlotIdx) ? options.preferredSlotIdx : null;
 
     if (!this.enabled) {
       const meta = {
@@ -319,19 +424,36 @@ export class ProviderRouter {
     const notices = [];
     const failures = [];
     let attemptCount = 0;
+    let switchedFromPrior = false;
+    let announcedTargetId = null;
+
+    const findNextReadyProvider = (afterIdx) => {
+      const now = this.now();
+      return candidates.slice(afterIdx + 1).find((c) => c.slots.some((s) => s.cooldownUntil <= now)) || null;
+    };
 
     for (let pIdx = 0; pIdx < candidates.length; pIdx++) {
       const provider = candidates[pIdx];
       if (!provider.slots.length) {
         const msg = `Provider "${provider.name}" skipped: no non-empty API key found in ${provider.envNames.join(", ")}.`;
         failures.push(msg);
-        if (pIdx < candidates.length - 1) {
-          notices.push(`[Routing Notice] ${msg} Falling back to "${candidates[pIdx + 1].name}".`);
+        switchedFromPrior = true;
+        const nextReady = findNextReadyProvider(pIdx);
+        if (nextReady && announcedTargetId !== nextReady.id) {
+          announcedTargetId = nextReady.id;
+          notices.push(`[Routing Notice] ${msg} Falling back to "${nextReady.name}" (model: ${nextReady.model}).`);
         }
         continue;
       }
 
-      const startSlot = this.activeKeyIdx.get(provider.id) % provider.slots.length;
+      const activeSlot = this.activeKeyIdx.get(provider.id) % provider.slots.length;
+      const canPinSlot =
+        pIdx === 0 &&
+        preferredSlotIdx !== null &&
+        preferredSlotIdx >= 0 &&
+        preferredSlotIdx < provider.slots.length &&
+        provider.slots[preferredSlotIdx].cooldownUntil <= this.now();
+      const startSlot = canPinSlot ? preferredSlotIdx : activeSlot;
       let triedAnySlot = false;
       for (let offset = 0; offset < provider.slots.length; offset++) {
         const slotIdx = (startSlot + offset) % provider.slots.length;
@@ -340,7 +462,7 @@ export class ProviderRouter {
         triedAnySlot = true;
         const epochAtStart = this.keyEpoch.get(provider.id);
         const cooldownGenAtStart = slot.cooldownGen;
-        const rotated = attemptCount > 0;
+        const rotated = attemptCount > 0 || switchedFromPrior;
         attemptCount++;
 
         const effectiveModel = pIdx === 0 && modelOverride ? modelOverride : provider.model;
@@ -364,8 +486,10 @@ export class ProviderRouter {
             slot.lastErrorKind = null;
             slot.lastStatus = "healthy";
           }
-          // Only update activeKeyIdx if no concurrent request rotated it while we were in flight.
-          if (this.keyEpoch.get(provider.id) === epochAtStart && this.activeKeyIdx.get(provider.id) !== slotIdx) {
+          // Only update activeKeyIdx if no concurrent request rotated it while we were in flight,
+          // and don't overwrite activeKeyIdx merely because an existing thread pinned an older healthy slot.
+          const isPinnedReuse = canPinSlot && slotIdx === preferredSlotIdx && preferredSlotIdx !== activeSlot;
+          if (!isPinnedReuse && this.keyEpoch.get(provider.id) === epochAtStart && this.activeKeyIdx.get(provider.id) !== slotIdx) {
             this.activeKeyIdx.set(provider.id, slotIdx);
             this.keyEpoch.set(provider.id, epochAtStart + 1);
           }
@@ -376,6 +500,7 @@ export class ProviderRouter {
             message: safeMsg,
             code: rawErr?.code,
             statusCode: rawErr?.statusCode ?? rawErr?.status ?? rawErr?.httpStatusCode,
+            codexErrorInfo: rawErr?.codexErrorInfo,
           });
           failures.push(`${provider.name} ${slot.label}: ${safeMsg}`);
           slot.lastErrorKind = kind;
@@ -392,7 +517,7 @@ export class ProviderRouter {
             slot.cooldownUntil = Math.max(slot.cooldownUntil, this.now() + delay);
           }
 
-          // Do not automatically replay a turn with an ambiguous execution outcome (e.g., workspace-write timeout).
+          // Do not automatically replay a turn with an ambiguous execution outcome (e.g., workspace-write timeout or post-side-effect failure).
           if (rawErr?.ambiguous && !allowAmbiguousFallback) {
             throw new Error(
               `[Routing Notice] Aborted automatic fallback because execution outcome is ambiguous: ${safeMsg}`,
@@ -414,20 +539,24 @@ export class ProviderRouter {
               break;
             }
             if (offset + 1 < provider.slots.length) continue;
-            const nextProv = candidates.slice(pIdx + 1).find((c) => c.slots.length > 0);
-            if (nextProv) {
+            switchedFromPrior = true;
+            const nextReady = findNextReadyProvider(pIdx);
+            if (nextReady) {
+              announcedTargetId = nextReady.id;
               notices.push(
-                `[Routing Notice] Provider "${provider.name}" exhausted all ${provider.slots.length} key(s) with 429 -> switched to fallback provider "${nextProv.name}" (model: ${nextProv.model}).`,
+                `[Routing Notice] Provider "${provider.name}" exhausted all ${provider.slots.length} key(s) with 429 -> switched to fallback provider "${nextReady.name}" (model: ${nextReady.model}).`,
               );
             }
             break;
           }
 
           if (kind === "provider_down") {
-            const nextProv = candidates.slice(pIdx + 1).find((c) => c.slots.length > 0);
-            if (nextProv) {
+            switchedFromPrior = true;
+            const nextReady = findNextReadyProvider(pIdx);
+            if (nextReady) {
+              announcedTargetId = nextReady.id;
               notices.push(
-                `[Routing Notice] Provider "${provider.name}" unavailable (${safeMsg}) -> switched to fallback provider "${nextProv.name}" (model: ${nextProv.model}).`,
+                `[Routing Notice] Provider "${provider.name}" unavailable (${safeMsg}) -> switched to fallback provider "${nextReady.name}" (model: ${nextReady.model}).`,
               );
             }
             break;
@@ -437,11 +566,20 @@ export class ProviderRouter {
         }
       }
       if (!triedAnySlot) {
+        switchedFromPrior = true;
         const remaining = Math.min(...provider.slots.map((slot) => slot.cooldownUntil)) - this.now();
         if (remaining > 0) {
           const etaSec = Math.ceil(remaining / 1000);
           failures.push(`${provider.name}: all ${provider.slots.length} key(s) cooling down (retry in ${etaSec}s).`);
-          notices.push(`[Routing Notice] Provider "${provider.name}" has all keys cooling down. Retry in ${etaSec}s.`);
+          const nextReady = findNextReadyProvider(pIdx);
+          if (nextReady && announcedTargetId !== nextReady.id) {
+            announcedTargetId = nextReady.id;
+            notices.push(
+              `[Routing Notice] Provider "${provider.name}" has all keys cooling down (retry in ${etaSec}s) -> switched to fallback provider "${nextReady.name}" (model: ${nextReady.model}).`,
+            );
+          } else if (!nextReady) {
+            notices.push(`[Routing Notice] Provider "${provider.name}" has all keys cooling down. Retry in ${etaSec}s.`);
+          }
         }
       }
     }

@@ -42,13 +42,126 @@ test("ProviderRouter enforces env-only secrets, rejects hardcoded keys, and fail
         },
         {},
       ),
-    /invalid env var name/,
+    (err) => {
+      assert.match(err.message, /invalid env var name/);
+      assert.ok(!err.message.includes("sk-1234567890abcdef"), "raw key in keyEnv must never be echoed in error");
+      return true;
+    },
+  );
+
+  assert.throws(
+    () =>
+      new ProviderRouter(
+        {
+          providers: {
+            badUrlCreds: {
+              baseUrl: "https://user:secretpass@api.example.com/v1",
+              wireApi: "chat",
+              model: "m",
+              keyEnv: "K",
+            },
+          },
+        },
+        { K: "val_123456" },
+      ),
+    /must not embed credentials in "baseUrl"/,
+  );
+
+  assert.throws(
+    () =>
+      new ProviderRouter(
+        {
+          providers: {
+            badUrlQuery: {
+              baseUrl: "https://api.example.com/v1?api_key=sk-secret999",
+              wireApi: "chat",
+              model: "m",
+              keyEnv: "K",
+            },
+          },
+        },
+        { K: "val_123456" },
+      ),
+    /must not embed credentials in "baseUrl" query/,
   );
 
   assert.throws(
     () => ProviderRouter.fromEnvironment({ CODEX_PROVIDERS_FILE: join(tmpdir(), "does-not-exist-987654.json") }),
     /CODEX_PROVIDERS_FILE does not exist/,
   );
+});
+
+test("redact scrubs secrets when providers.json is disabled, strips source keyEnv from childEnv, and scrubs baseUrl endpoints", () => {
+  const noProviders = new ProviderRouter(null, { OPENAI_API_KEY: "sk-openai-default-secret-999" });
+  const redactedDefault = noProviders.redact(
+    "401 for sk-openai-default-secret-999 and Bearer tok_abc123456789 and sk-anotherkey12345678",
+  );
+  assert.ok(!redactedDefault.includes("sk-openai-default-secret-999"));
+  assert.ok(!redactedDefault.includes("tok_abc123456789"));
+  assert.ok(!redactedDefault.includes("sk-anotherkey12345678"));
+
+  const router = new ProviderRouter(
+    {
+      providers: {
+        corp: {
+          baseUrl: "https://internal-gw.corp.local:8443/v1",
+          wireApi: "responses",
+          model: "m1",
+          keyEnv: "CORP_LLM_AUTH",
+        },
+      },
+    },
+    { CORP_LLM_AUTH: "corp_secret_val_42" },
+  );
+  assert.equal(router.childEnv.CORP_LLM_AUTH, undefined, "source keyEnv must be removed from childEnv");
+  const errMsg = router.redact("connect failed to https://internal-gw.corp.local:8443/v1/responses using corp_secret_val_42");
+  assert.ok(!errMsg.includes("internal-gw.corp.local"));
+  assert.ok(!errMsg.includes("corp_secret_val_42"));
+  assert.match(errMsg, /\[endpoint:corp\]\/responses/);
+});
+
+test("classifyError handles codex-cli 0.180.0 codexErrorInfo variants and cooldown-skipped fallback announces active provider", async () => {
+  assert.equal(classifyError({ message: "Reached the retry limit for responses", codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } }), "rate_limit");
+  assert.equal(classifyError({ message: "Reached the retry limit for responses", codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 503 } } }), "provider_down");
+  assert.equal(classifyError({ message: "Stream connect error", codexErrorInfo: { responseStreamConnectionFailed: { httpStatusCode: null } } }), "provider_down");
+  assert.equal(classifyError({ message: "Usage limit", codexErrorInfo: "rateLimitExceeded" }), "rate_limit");
+  assert.equal(classifyError({ message: "Usage limit", codexErrorInfo: "usageLimitExceeded" }), "rate_limit");
+  assert.equal(classifyError({ message: "Oops", codexErrorInfo: "internalServerError" }), "provider_down");
+  assert.equal(classifyError({ message: "Oops", codexErrorInfo: "serverOverloaded" }), "provider_down");
+  assert.equal(classifyError({ message: "Bad param", codexErrorInfo: "badRequest" }), "fatal");
+
+  let clock = 1_000_000;
+  const router = new ProviderRouter(
+    {
+      defaultProvider: "a",
+      fallbackOrder: ["a", "b", "c"],
+      providers: {
+        a: { name: "ProvA", baseUrl: "https://a.example.com/v1", wireApi: "responses", model: "ma", keyEnv: "KA" },
+        b: { name: "ProvB", baseUrl: "https://b.example.com/v1", wireApi: "responses", model: "mb", keyEnv: "KB" },
+        c: { name: "ProvC", baseUrl: "https://c.example.com/v1", wireApi: "chat", model: "mc", keyEnv: "KC" },
+      },
+    },
+    { KA: "key_a_111111", KB: "key_b_222222", KC: "key_c_333333" },
+    { now: () => clock, random: () => 0.5 },
+  );
+
+  // Put both A and B into cooldown; C succeeds and must be announced (never claiming switch to cooling B)
+  const r1 = await router.execute("a", null, async ({ providerMeta }) => {
+    if (providerMeta.id === "a" || providerMeta.id === "b") throw new Error("429 Too Many Requests");
+    return { who: providerMeta.id };
+  });
+  assert.equal(r1.who, "c");
+
+  // On next call while A and B are both cooling, rotated must be true and notice must announce ProvC
+  let sawRotated = false;
+  const r2 = await router.execute("a", null, async ({ providerMeta, rotated }) => {
+    sawRotated = rotated;
+    return { who: providerMeta.id };
+  });
+  assert.equal(r2.who, "c");
+  assert.equal(sawRotated, true);
+  assert.ok(r2.notices.some((n) => /switched to fallback provider "ProvC" \(model: mc\)/.test(n)));
+  assert.ok(!r2.notices.some((n) => /switched to fallback provider "ProvB"/.test(n)));
 });
 
 test("classifyError avoids false positives on validation/config messages", () => {

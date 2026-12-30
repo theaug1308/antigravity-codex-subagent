@@ -36,8 +36,53 @@
         {
           "name": "CODEX_PROVIDERS_FILE",
           "description": "Optional path to a providers.json file defining OpenAI-compatible provider profiles and env-var key names (set to \"off\" to use ~/.codex/config.toml).",
+          "format": "filepath",
           "isRequired": false,
           "isSecret": false
+        },
+        {
+          "name": "CODEX_PROVIDER",
+          "description": "Optional default provider profile ID overriding defaultProvider in providers.json.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CODEX_REVIEW_MODE",
+          "description": "Optional review transport override: \"native\" (review/start) or \"diff\" (git diff via turn/start).",
+          "choices": ["native", "diff"],
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CODEX_DEFAULT_SANDBOX",
+          "description": "Default sandbox mode for codex_exec (\"read-only\" or \"workspace-write\").",
+          "choices": ["read-only", "workspace-write"],
+          "isRequired": false,
+          "isSecret": false,
+          "default": "read-only"
+        },
+        {
+          "name": "CODEX_TIMEOUT_MS",
+          "description": "Default turn timeout in milliseconds (5000..600000).",
+          "format": "number",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "180000"
+        },
+        {
+          "name": "CODEX_LEDGER_FILE",
+          "description": "Optional JSONL cost ledger file path (set to \"off\" to disable).",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CODEX_CACHE_WARN_THRESHOLD",
+          "description": "Cache-hit threshold (0..1) below which non-baseline turns emit a [Cache Warning].",
+          "format": "number",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "0.55"
         }
       ]
     }

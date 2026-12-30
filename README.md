@@ -34,7 +34,7 @@ flowchart LR
 
 ### Prerequisites
 - **Node.js 20+**
-- **OpenAI Codex CLI** installed (`codex --version`)
+- **OpenAI Codex CLI** installed (`codex --version`) — including global npm installs (`npm install -g @openai/codex` `.cmd` shims on Windows)
 - Verified with **codex-cli 0.180.0** on Node.js 24 (CI covers Node 20 & 22 on Ubuntu, macOS Intel, and Windows with mocks). Note that `codex app-server` is currently marked experimental upstream, so future Codex CLI updates may change protocol details.
 
 ### Option A: Install as an Antigravity Plugin (Recommended)
@@ -98,8 +98,8 @@ The Codex CLI prerequisite still applies. Listed on the official MCP Registry as
 
 If you skip `providers.json`, the bridge uses your existing `~/.codex/config.toml`. To enable multi-provider profiles, key rotation, optional pricing, and fallback:
 
-1. Copy [providers.example.json](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/providers.example.json) to `providers.json` in the plugin folder (or point `CODEX_PROVIDERS_FILE` to it).
-2. Set your API keys **only as environment variables** (hardcoded keys in `providers.json` are rejected at startup and never written to logs or files):
+1. Copy [providers.example.json](https://github.com/theaug1308/antigravity-codex-subagent/blob/main/providers.example.json) to `providers.json` in `${PLUGIN_DATA}` or the plugin folder (`${PLUGIN_DATA}/providers.json` takes precedence over the plugin root), or point `CODEX_PROVIDERS_FILE` to it.
+2. Set your API keys **only as environment variables** (hardcoded keys in `providers.json`, credentials in `baseUrl`, and raw keys in `keyEnv` are rejected at startup without echoing secrets to logs or `--doctor`). A single `keyEnv` variable can also hold comma-separated keys (`KEY_1,KEY_2`):
 
 ```json
 {
@@ -140,8 +140,8 @@ If you skip `providers.json`, the bridge uses your existing `~/.codex/config.tom
 Switching your active provider is a single-field change (`"defaultProvider"` or `CODEX_PROVIDER=deepseek`).
 
 - **429 rate-limit rotation:** If `PRIMARY_API_KEY_1` returns `429`, the router automatically rotates to `PRIMARY_API_KEY_2` and prints a visible `[Routing Notice]`.
-- **503 / timeout fallback:** If the primary provider returns `503` or times out, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
-- **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If a provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` directly via `turn/start`.
+- **503 / timeout fallback:** If the primary provider returns `503`, times out, or has all keys in cooldown, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts or mid-turn failures after file/command side effects on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
+- **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If a provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` (including untracked file contents for uncommitted reviews) directly via `turn/start`.
 
 ### Using with 9Router or CC Switch
 
@@ -161,7 +161,24 @@ The primary Antigravity model only needs to specify a `role` on `codex_exec`:
 | `reviewer` | `xhigh` | Adversarial diff review (`codex_review` default) |
 | `architect` | `max` | Hard architecture trade-offs, multi-module debugging |
 
-Every completed turn appends a secret-free JSONL entry (timestamp, provider, model, role, effort, cached/uncached input tokens, output tokens, cache hit rate) to `CODEX_LEDGER_FILE` (default: `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl`).
+Every completed winning turn appends a secret-free JSONL entry (timestamp, provider, model, role, effort, cached/uncached input tokens, output tokens, cache hit rate) to `CODEX_LEDGER_FILE` (default: `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl`). Failed or timed-out attempts are not logged; ephemeral `codex_review` turns are always recorded as `baseline`.
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CODEX_BIN` | `codex` | Path or executable name for Codex CLI (supports `.cmd`/`.bat` shims on Windows). |
+| `CODEX_PROVIDERS_FILE` | `${PLUGIN_DATA}/providers.json` or `<plugin>/providers.json` | Path to `providers.json`, or `off`/`none`/`false` to use `~/.codex/config.toml`. |
+| `CODEX_PROVIDERS_JSON` | *(unset)* | Inline JSON provider config (takes precedence over `CODEX_PROVIDERS_FILE`). |
+| `CODEX_PROVIDER` | `defaultProvider` | Override the default provider profile ID. |
+| `CODEX_REVIEW_MODE` | provider `reviewMode` or `native` | Force `native` or `diff` transport for `codex_review`. |
+| `CODEX_DEFAULT_SANDBOX` | `read-only` | Default sandbox for `codex_exec` (`read-only` or `workspace-write`). |
+| `CODEX_DEFAULT_EFFORT` | *(role default)* | Fallback reasoning effort when neither `effort` nor `role` is specified. |
+| `CODEX_DEFAULT_MODEL` | *(unset)* | Default model when `providers.json` is not configured. |
+| `CODEX_TIMEOUT_MS` | `180000` | Default turn timeout in milliseconds (`5000`–`600000`). |
+| `CODEX_LEDGER_FILE` | `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl` | Path to JSONL ledger, or `off`/`none`/`false` to disable. |
+| `CODEX_CACHE_WARN_THRESHOLD` | `0.55` | Cache-hit threshold (`0`–`1`) below which non-baseline turns emit `[Cache Warning]`. |
+| `PLUGIN_DATA` | *(unset)* | Plugin data directory used for implicit `providers.json` and `cost-ledger.jsonl` lookup. |
 
 ## Features
 
