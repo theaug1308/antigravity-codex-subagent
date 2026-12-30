@@ -3,6 +3,7 @@
 Three tools. Zero dependencies. Rate-limit-aware Codex execution with transparent cache and cost tracking.
 
 [![CI](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/antigravity-codex-subagent.svg)](https://www.npmjs.com/package/antigravity-codex-subagent)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-20%2B-339933)](package.json)
 [![On MCP Radar](https://mcp.liqiwa.com/badge.svg)](https://mcp.liqiwa.com/s/theaug1308--antigravity-codex-subagent.html)
@@ -35,6 +36,31 @@ flowchart LR
 - **Node.js 20+**
 - **OpenAI Codex CLI** installed (`codex --version`)
 - Verified with **codex-cli 0.180.0** on Node.js 24 (CI covers Node 20 & 22 on Ubuntu, macOS Intel, and Windows with mocks). Note that `codex app-server` is currently marked experimental upstream, so future Codex CLI updates may change protocol details.
+
+### Install via npm (any MCP host)
+
+Run a quick offline check:
+
+```sh
+npx -y antigravity-codex-subagent --doctor
+```
+
+Add the server to your MCP host config:
+
+```json
+{
+  "mcpServers": {
+    "codex-subagent": {
+      "command": "npx",
+      "args": ["-y", "antigravity-codex-subagent"]
+    }
+  }
+}
+```
+
+The Codex CLI prerequisite still applies; the Antigravity plugin install (clone below) remains the full-featured path with the bundled always-on rule, orchestrator skill, and usage dashboard entrypoints.
+
+Listed on the official MCP Registry as [`io.github.theaug1308/antigravity-codex-subagent`](https://registry.modelcontextprotocol.io/v0/servers?search=antigravity-codex-subagent).
 
 ### 1. Install as an Antigravity Plugin (Recommended)
 
