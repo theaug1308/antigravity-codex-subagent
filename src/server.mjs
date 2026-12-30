@@ -93,18 +93,32 @@ function findWindowsExecutable(bin, env) {
   return null;
 }
 
+const UNSAFE_WIN_CMD_CHARS_RE = /[%"!&|<>^\r\n]/;
+
 export function resolveCodexSpawn(codexBin, args, env = process.env, platform = process.platform) {
   if (platform !== "win32") {
     return { cmd: codexBin, args, spawnOptions: {} };
   }
   const resolved = findWindowsExecutable(codexBin, env);
   const target = resolved || codexBin;
-  if (/\.(cmd|bat)$/i.test(target) && (resolved || existsSync(target))) {
+  if (/\.(cmd|bat)$/i.test(target)) {
+    if (!resolved && !existsSync(target)) {
+      const err = new Error(`spawn ${codexBin} ENOENT`);
+      err.code = "ENOENT";
+      throw err;
+    }
+    if (UNSAFE_WIN_CMD_CHARS_RE.test(target)) {
+      const err = new Error(
+        `Refusing to execute Windows batch shim "${codexBin}" containing unsafe shell metacharacters.`,
+      );
+      err.code = "EINVAL";
+      throw err;
+    }
     const quoteArg = (s) => `"${String(s).replace(/"/g, '""')}"`;
-    const cmdLine = `"${[quoteArg(target), ...args.map((a) => (/[\s"&|<>^()]/.test(a) ? quoteArg(a) : a))].join(" ")}"`;
+    const cmdLine = `"${[quoteArg(target), ...args.map((a) => (/[\s()]/.test(a) ? quoteArg(a) : a))].join(" ")}"`;
     return {
       cmd: env.ComSpec || env.COMSPEC || "cmd.exe",
-      args: ["/d", "/s", "/c", cmdLine],
+      args: ["/d", "/v:off", "/s", "/c", cmdLine],
       spawnOptions: { windowsVerbatimArguments: true },
     };
   }
@@ -584,12 +598,11 @@ export class CodexAppServer {
 
   async #spawnAndInit() {
     const rawBin = this.env.CODEX_BIN || "codex";
-    const resolved = this.env.CODEX_NODE_SCRIPT
-      ? { cmd: process.execPath, args: [this.env.CODEX_NODE_SCRIPT, "app-server", "--stdio"], spawnOptions: {} }
-      : resolveCodexSpawn(rawBin, ["app-server", "--stdio"], this.router.childEnv);
-
     let child;
     try {
+      const resolved = this.env.CODEX_NODE_SCRIPT
+        ? { cmd: process.execPath, args: [this.env.CODEX_NODE_SCRIPT, "app-server", "--stdio"], spawnOptions: {} }
+        : resolveCodexSpawn(rawBin, ["app-server", "--stdio"], this.router.childEnv);
       child = spawn(resolved.cmd, resolved.args, {
         env: this.router.childEnv,
         stdio: ["pipe", "pipe", "pipe"],
@@ -597,9 +610,9 @@ export class CodexAppServer {
         ...resolved.spawnOptions,
       });
     } catch (e) {
-      if (e?.code === "ENOENT" || e?.code === "EINVAL") {
+      if (e?.code === "ENOENT") {
         throw new Error(
-          `Failed to start Codex CLI "${rawBin}" (${e.code}). Ensure Codex CLI is installed, on PATH (or set CODEX_BIN to the executable path), and any interpreter/cwd exists.`,
+          `Failed to start Codex CLI "${rawBin}" (ENOENT). Ensure Codex CLI is installed, on PATH (or set CODEX_BIN to the executable path), and any interpreter/cwd exists.`,
           { cause: e },
         );
       }
@@ -1200,6 +1213,7 @@ export async function runDoctor(env = process.env) {
   try {
     const resolved = resolveCodexSpawn(codexBin, ["--version"], env);
     const { stdout } = await execFileAsync(resolved.cmd, resolved.args, {
+      env,
       windowsHide: true,
       timeout: 10_000,
       ...resolved.spawnOptions,

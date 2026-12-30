@@ -859,10 +859,24 @@ test("Windows .cmd shim resolution, unknown CLI flags, non-mutating --doctor, an
     const resolved = resolveCodexSpawn("codex", ["app-server", "--stdio"], { PATH: tempDir, PATHEXT: ".EXE;.CMD", ComSpec: "cmd.exe" }, "win32");
     assert.equal(resolved.cmd, "cmd.exe");
     assert.equal(resolved.spawnOptions.windowsVerbatimArguments, true);
-    assert.match(resolved.args[3], /codex\.cmd/i);
+    assert.match(resolved.args[4], /codex\.cmd/i);
 
     const missing = resolveCodexSpawn("definitely-not-there-bin", ["--version"], { PATH: tempDir, PATHEXT: ".EXE;.CMD" }, "win32");
     assert.equal(missing.cmd, "definitely-not-there-bin");
+
+    assert.throws(
+      () => resolveCodexSpawn(join(tempDir, "missing.cmd"), ["--version"], { PATH: tempDir }, "win32"),
+      (err) => err?.code === "ENOENT",
+    );
+    const unsafeDir = join(tempDir, "a&%EVIL%^b");
+    await writeFile(join(tempDir, "safe.cmd"), "@echo off\r\n", "utf8");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(unsafeDir, { recursive: true });
+    await writeFile(join(unsafeDir, "codex.cmd"), "@echo off\r\n", "utf8");
+    assert.throws(
+      () => resolveCodexSpawn(join(unsafeDir, "codex.cmd"), ["--version"], { PATH: tempDir }, "win32"),
+      /unsafe shell metacharacters/,
+    );
 
     // 2. Unknown CLI flags exit with code 2 instead of hanging on stdin
     let exitStatus = 0;

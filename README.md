@@ -174,7 +174,7 @@ Every completed winning turn appends a secret-free JSONL entry (timestamp, provi
 | `CODEX_REVIEW_MODE` | provider `reviewMode` or `native` | Force `native` or `diff` transport for `codex_review`. |
 | `CODEX_DEFAULT_SANDBOX` | `read-only` | Default sandbox for `codex_exec` (`read-only` or `workspace-write`). |
 | `CODEX_DEFAULT_EFFORT` | *(role default)* | Fallback reasoning effort when neither `effort` nor `role` is specified. |
-| `CODEX_DEFAULT_MODEL` | *(unset)* | Default model when `providers.json` is not configured. |
+| `CODEX_DEFAULT_MODEL` | *(unset)* | Default model when `providers.json` is not configured (ignored when `providers.json` is active, where each provider profile requires its own `"model"`). |
 | `CODEX_TIMEOUT_MS` | `180000` | Default turn timeout in milliseconds (`5000`–`600000`). |
 | `CODEX_LEDGER_FILE` | `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl` | Path to JSONL ledger, or `off`/`none`/`false` to disable. |
 | `CODEX_CACHE_WARN_THRESHOLD` | `0.55` | Cache-hit threshold (`0`–`1`) below which non-baseline turns emit `[Cache Warning]`. |
