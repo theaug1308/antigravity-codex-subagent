@@ -5,6 +5,7 @@ Three tools. Zero dependencies. Rate-limit-aware Codex execution with transparen
 [![CI](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-20%2B-339933)](package.json)
+[![On MCP Radar](https://mcp.liqiwa.com/badge.svg)](https://mcp.liqiwa.com/s/theaug1308--antigravity-codex-subagent.html)
 
 <p align="center">
   <img src="assets/demo.gif" alt="Demo: Gemini orchestrating a fixer subagent, running npm test, and reviewing the diff with codex_review" width="900">

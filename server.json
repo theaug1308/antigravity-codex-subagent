@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.theaug1308/antigravity-codex-subagent",
+  "title": "Antigravity Codex Subagent",
+  "description": "Antigravity plugin & MCP bridge over codex app-server for OpenAI-compatible subagents.",
+  "websiteUrl": "https://github.com/theaug1308/antigravity-codex-subagent",
+  "repository": {
+    "url": "https://github.com/theaug1308/antigravity-codex-subagent",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "antigravity-codex-subagent",
+      "version": "0.3.0",
+      "runtimeHint": "node",
+      "runtimeArguments": [
+        {
+          "type": "positional",
+          "value": "src/server.mjs"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CODEX_BIN",
+          "description": "Path or executable name for the Codex CLI binary (defaults to \"codex\" on PATH).",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "codex"
+        },
+        {
+          "name": "CODEX_PROVIDERS_FILE",
+          "description": "Optional path to a providers.json file defining OpenAI-compatible provider profiles and env-var key names (set to \"off\" to use ~/.codex/config.toml).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}
