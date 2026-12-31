@@ -531,3 +531,136 @@ test("getPricing resolves model-specific overrides, returns null when unpriced, 
     /pricing/,
   );
 });
+
+test("model rotation on definite 404 model-not-supported: rotates once per model, keeps healthy key, ignores non-model errors, respects explicit override, and blocks side-effect replay", async () => {
+  // Classification precision
+  assert.equal(classifyError("unexpected status 404 Not Found: The model 'm-a' does not exist"), "model_unavailable");
+  assert.equal(
+    classifyError({ statusCode: 404, message: "model_not_supported: model m-a is not available" }),
+    "model_unavailable",
+  );
+  assert.equal(
+    classifyError({
+      message: "unexpected status 404 Not Found: model m-a not supported",
+      codexErrorInfo: { http_connection_failed: { http_status_code: 404 } },
+    }),
+    "model_unavailable",
+  );
+  // Must NOT rotate on generic endpoint 404, 403, 400, 401
+  assert.equal(classifyError("unexpected status 404 Not Found: Cannot POST /v1/responses"), "fatal");
+  assert.equal(classifyError("unexpected status 403 Forbidden: model m-a requires interactive client"), "fatal");
+  assert.equal(classifyError("401 Unauthorized: invalid key"), "fatal");
+  assert.equal(classifyError("400 Bad Request: invalid model parameter"), "fatal");
+
+  // Config validation for transport and fallbackModels
+  assert.throws(
+    () =>
+      new ProviderRouter(
+        { providers: { bad: { baseUrl: "https://a.example.com/v1", model: "m", transport: "bogus", keyEnv: "K" } } },
+        { K: "k123456" },
+      ),
+    /invalid transport/,
+  );
+  assert.throws(
+    () =>
+      new ProviderRouter(
+        { providers: { bad: { baseUrl: "https://a.example.com/v1", model: "m", fallbackModels: [""], keyEnv: "K" } } },
+        { K: "k123456" },
+      ),
+    /invalid "fallbackModels"/,
+  );
+
+  let clock = new Date(2026, 11, 31, 10, 0, 0).getTime();
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-rot-test-"));
+  const statePath = join(tempDir, "model-rotation.json");
+  const rawCfg = {
+    defaultProvider: "p1",
+    providers: {
+      p1: {
+        name: "RotatingProvider",
+        baseUrl: "https://rot.example.com/v1",
+        wireApi: "responses",
+        model: "model-a",
+        fallbackModels: ["model-b", "model-c"],
+        keyEnv: "RK",
+      },
+    },
+  };
+
+  try {
+    const router = new ProviderRouter(rawCfg, { RK: "rot_secret_key_123" }, { now: () => clock, rotationStatePath: statePath });
+
+    // 1. Explicit model override does NOT rotate to fallbackModels
+    const explicitTried = [];
+    await assert.rejects(
+      () =>
+        router.execute("p1", "custom-pinned-model", async ({ providerMeta }) => {
+          explicitTried.push(providerMeta.model);
+          throw new Error("404 Not Found: model custom-pinned-model not supported");
+        }),
+      /404 Not Found/,
+    );
+    assert.deepEqual(explicitTried, ["custom-pinned-model"]);
+
+    // 2. Ambiguous failure (after side effects) does NOT rotate model
+    const ambTried = [];
+    await assert.rejects(
+      () =>
+        router.execute(
+          "p1",
+          null,
+          async ({ providerMeta }) => {
+            ambTried.push(providerMeta.model);
+            const err = new Error("404 Not Found: model model-a is not supported");
+            err.ambiguous = true;
+            throw err;
+          },
+          { allowAmbiguousFallback: false },
+        ),
+      /ambiguous/,
+    );
+    assert.deepEqual(ambTried, ["model-a"]);
+
+    // 3. Definite 404 rotates model-a -> model-b without penalizing the healthy API key
+    const tried = [];
+    const res = await router.execute("p1", null, async ({ providerMeta }) => {
+      tried.push(providerMeta.model);
+      if (providerMeta.model === "model-a") {
+        throw new Error("unexpected status 404 Not Found: model model-a is not supported");
+      }
+      return { ran: providerMeta.model };
+    });
+    assert.deepEqual(tried, ["model-a", "model-b"]);
+    assert.equal(res.ran, "model-b");
+    assert.equal(res.providerMeta.model, "model-b");
+    assert.equal(res.providerMeta.rotatedFromModel, "model-a");
+    assert.ok(res.notices.some((n) => /model "model-a" unavailable \(404\) -> rotated to fallback model "model-b"/.test(n)));
+    const slotHealth = router.getPoolHealth()[0].slots[0];
+    assert.equal(slotHealth.status, "healthy");
+    assert.equal(slotHealth.failures, 0);
+
+    // 4. New router instance on the SAME local day loads persisted rotation state and skips model-a directly
+    const routerSameDay = new ProviderRouter(rawCfg, { RK: "rot_secret_key_123" }, { now: () => clock, rotationStatePath: statePath });
+    const sameDayTried = [];
+    const res2 = await routerSameDay.execute("p1", null, async ({ providerMeta }) => {
+      sameDayTried.push(providerMeta.model);
+      return { ran: providerMeta.model };
+    });
+    assert.deepEqual(sameDayTried, ["model-b"]);
+    assert.equal(res2.providerMeta.rotatedFromModel, "model-a");
+    assert.ok(res2.notices.some((n) => /primary model "model-a" is marked unavailable for 2026-12-31 -> using fallback model "model-b"/.test(n)));
+
+    // 5. Next local day expires rotation state and retries primary model-a first
+    clock = new Date(2027, 0, 1, 0, 5, 0).getTime();
+    const routerNextDay = new ProviderRouter(rawCfg, { RK: "rot_secret_key_123" }, { now: () => clock, rotationStatePath: statePath });
+    const nextDayTried = [];
+    const res3 = await routerNextDay.execute("p1", null, async ({ providerMeta }) => {
+      nextDayTried.push(providerMeta.model);
+      return { ran: providerMeta.model };
+    });
+    assert.deepEqual(nextDayTried, ["model-a"]);
+    assert.equal(res3.providerMeta.rotatedFromModel, null);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

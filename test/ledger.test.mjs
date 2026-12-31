@@ -280,3 +280,20 @@ rl.on("line", (line) => {
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("buildUsageRecord and formatUsageLines record transport and rotatedFrom model transparently", () => {
+  const rec = buildUsageRecord({
+    provider: "TuiDemo",
+    model: "model-fallback",
+    rotatedFrom: "model-primary",
+    transport: "tui",
+    role: "fixer",
+    effort: "medium",
+    tokenUsage: { inputTokens: 2000, cachedInputTokens: 1000, outputTokens: 100 },
+  });
+  assert.equal(rec.model, "model-fallback");
+  assert.equal(rec.rotatedFrom, "model-primary");
+  assert.equal(rec.transport, "tui");
+  const text = formatUsageLines(rec).join("\n");
+  assert.match(text, /model=model-fallback rotated_from=model-primary transport=tui/);
+});
