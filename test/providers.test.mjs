@@ -546,6 +546,13 @@ test("model rotation on definite 404 model-not-supported: rotates once per model
     }),
     "model_unavailable",
   );
+  assert.equal(
+    classifyError({
+      message: "model_not_found: The model 'm-a' does not exist",
+      codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+    }),
+    "model_unavailable",
+  );
   // Must NOT rotate on generic endpoint 404, 403, 400, 401
   assert.equal(classifyError("unexpected status 404 Not Found: Cannot POST /v1/responses"), "fatal");
   assert.equal(classifyError("unexpected status 403 Forbidden: model m-a requires interactive client"), "fatal");
@@ -648,6 +655,7 @@ test("model rotation on definite 404 model-not-supported: rotates once per model
     });
     assert.deepEqual(sameDayTried, ["model-b"]);
     assert.equal(res2.providerMeta.rotatedFromModel, "model-a");
+    assert.equal(res2.attemptRotated, false, "steady daily fallback model must not flag in-call rotation");
     assert.ok(res2.notices.some((n) => /primary model "model-a" is marked unavailable for 2026-12-31 -> using fallback model "model-b"/.test(n)));
 
     // 5. Next local day expires rotation state and retries primary model-a first

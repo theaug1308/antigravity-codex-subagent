@@ -3,7 +3,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PTY_WIN_SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), "pty-win.ps1");
@@ -25,7 +25,7 @@ export const MAX_CLI_PROMPT_CHARS_WIN = 16_000;
 export const MAX_CLI_PROMPT_BYTES_POSIX = 64_000;
 
 const POSIX_PTY_PY = `
-import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
 argv = json.loads(os.environ.pop("AGY_PTY_ARGV_JSON"))
 cwd = os.environ.pop("AGY_PTY_CWD", None) or None
 master, slave = pty.openpty()
@@ -35,6 +35,12 @@ os.close(slave)
 def forward_term(sig, _frame):
     try: os.killpg(proc.pid, signal.SIGTERM)
     except Exception: pass
+    for _ in range(6):
+        if proc.poll() is not None: break
+        time.sleep(0.1)
+    if proc.poll() is None:
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except Exception: pass
 signal.signal(signal.SIGTERM, forward_term)
 signal.signal(signal.SIGINT, forward_term)
 stdin_fd = sys.stdin.fileno()
@@ -160,7 +166,8 @@ function extractAssistantTextFromResponseItem(payload) {
 export function parseRolloutContent(content, options = {}) {
   const fromLine = Number.isInteger(options.fromLine) && options.fromLine > 0 ? options.fromLine : 0;
   const baseTotal = options.baseTotal || null;
-  const lines = String(content || "").split(/\r?\n/);
+  const rawLines = String(content || "").split(/\r?\n/);
+  const lines = rawLines.length && rawLines[rawLines.length - 1] === "" ? rawLines.slice(0, -1) : rawLines;
 
   let sessionId = null;
   let modelProvider = null;
@@ -308,7 +315,7 @@ export function buildTuiArgs({
   platform = process.platform,
 }) {
   const args = [];
-  if (resumeThreadId) args.push("resume", resumeThreadId);
+  if (resumeThreadId) args.push("resume");
   args.push("--no-daemon", "--no-alt-screen");
   if (model && model !== "default") args.push("-m", model);
   args.push("-s", sandbox, "-a", "never", "-C", cwd);
@@ -322,10 +329,12 @@ export function buildTuiArgs({
     args.push("-c", `model_providers.${runtimeProviderId}.env_key=${JSON.stringify(providerMeta.codexEnvKey)}`);
   }
   if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+  if (resumeThreadId) args.push(resumeThreadId);
 
   const deliverViaStdin = isOversizedCliPrompt(prompt, platform);
   if (!deliverViaStdin && prompt) {
-    args.push(prompt);
+    // Prefix `--` so leading-dash prompts (e.g. markdown bullets `- Fix X`) are never parsed as CLI flags.
+    args.push("--", prompt);
   }
   return { args, deliverViaStdin };
 }
@@ -427,10 +436,17 @@ function listRolloutFiles(sessionsRoot) {
   return files;
 }
 
-function findRolloutBySessionId(sessionsRoot, sessionId) {
-  if (!sessionId) return null;
+export function findRolloutBySessionId(sessionsRoot, sessionId) {
+  if (!sessionId || /[\\/]/.test(sessionId)) return null;
+  const exactName = `${sessionId}.jsonl`;
+  const suffix = `-${sessionId}.jsonl`;
   const files = listRolloutFiles(sessionsRoot);
-  return files.find((f) => f.includes(sessionId)) || null;
+  return (
+    files.find((f) => {
+      const base = basename(f);
+      return base === exactName || base.endsWith(suffix);
+    }) || null
+  );
 }
 
 function findNewMatchingRollout(sessionsRoot, priorFiles, runtimeProviderId, startedAtMs) {
@@ -459,16 +475,17 @@ function findNewMatchingRollout(sessionsRoot, priorFiles, runtimeProviderId, sta
 function terminateChild(child) {
   if (!child || child.killed) return;
   try {
-    if (child.stdin?.writable) child.stdin.write("\x03");
+    if (child.stdin?.writable) child.stdin.write("\x03\x03");
   } catch {}
   try {
     child.kill("SIGTERM");
   } catch {}
+  // Allow POSIX python3 wrapper up to ~600ms to escalate SIGKILL to the child process group first.
   setTimeout(() => {
     try {
       if (child.exitCode === null) child.kill("SIGKILL");
     } catch {}
-  }, 800).unref();
+  }, 1_400).unref();
 }
 
 export async function runTuiTurn({
@@ -544,14 +561,16 @@ export async function runTuiTurn({
     let settled = false;
     let ptyTail = "";
     let stdinDelivered = false;
-    let stdinTimer = null;
+    let stdinDebounceTimer = null;
+    let stdinMaxTimer = null;
     let pollTimer = null;
     let timeoutTimer = null;
     let childExited = false;
     let childExitCode = null;
 
     const cleanup = () => {
-      clearTimeout(stdinTimer);
+      clearTimeout(stdinDebounceTimer);
+      clearTimeout(stdinMaxTimer);
       clearInterval(pollTimer);
       clearTimeout(timeoutTimer);
     };
@@ -561,18 +580,32 @@ export async function runTuiTurn({
       settled = true;
       cleanup();
       terminateChild(child);
-      if (ok) resolveTurn(val);
-      else rejectTurn(val);
+      const settle = () => {
+        if (ok) resolveTurn(val);
+        else rejectTurn(val);
+      };
+      if (childExited || child.exitCode !== null) {
+        settle();
+        return;
+      }
+      const waitTimer = setTimeout(settle, 1_600);
+      waitTimer.unref?.();
+      child.once("close", () => {
+        clearTimeout(waitTimer);
+        settle();
+      });
     };
 
     const deliverPromptIfNeeded = () => {
       if (!deliverViaStdin || stdinDelivered || settled) return;
       stdinDelivered = true;
-      clearTimeout(stdinTimer);
+      clearTimeout(stdinDebounceTimer);
+      clearTimeout(stdinMaxTimer);
       try {
         if (child.stdin?.writable) {
-          // Bracketed paste avoids premature Enter submission on embedded newlines in large diffs.
-          child.stdin.write(`\x1b[200~${prompt}\x1b[201~\r`);
+          // Strip embedded bracketed-paste delimiters so diff content cannot close paste mode early.
+          const safePaste = String(prompt).replace(/\x1b\[20[01]~/g, "");
+          child.stdin.write(`\x1b[200~${safePaste}\x1b[201~\r`);
         }
       } catch {}
     };
@@ -581,8 +614,8 @@ export async function runTuiTurn({
       ptyTail += chunk.toString("utf8");
       if (ptyTail.length > MAX_PTY_OUTPUT_CHARS) ptyTail = ptyTail.slice(-MAX_PTY_OUTPUT_CHARS);
       if (deliverViaStdin && !stdinDelivered) {
-        clearTimeout(stdinTimer);
-        stdinTimer = setTimeout(deliverPromptIfNeeded, 250);
+        clearTimeout(stdinDebounceTimer);
+        stdinDebounceTimer = setTimeout(deliverPromptIfNeeded, 250);
       }
     };
 
@@ -590,7 +623,8 @@ export async function runTuiTurn({
     child.stderr?.on("data", appendPty);
 
     if (deliverViaStdin) {
-      stdinTimer = setTimeout(deliverPromptIfNeeded, 1_200);
+      // Hard max-wait ceiling ensures continuous TUI spinner redraws cannot starve debounce forever.
+      stdinMaxTimer = setTimeout(deliverPromptIfNeeded, 1_200);
     }
 
     const inspectRollout = (allowExitFallback) => {
