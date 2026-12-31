@@ -1295,3 +1295,27 @@ rl.on("line", (line) => {
     tuiHandler.close();
   }
 });
+
+test("orchestrator skill, always-on rule, and README document the failure self-selection steps", async () => {
+  const root = resolve(SERVER_PATH, "../..");
+  const skill = await readFile(join(root, "skills/codex-orchestrator/SKILL.md"), "utf8");
+  const rule = await readFile(join(root, "rules/AGENTS.md"), "utf8");
+  const readme = await readFile(join(root, "README.md"), "utf8");
+
+  for (const [label, doc] of [
+    ["SKILL.md", skill],
+    ["AGENTS.md", rule],
+    ["README.md", readme],
+  ]) {
+    assert.match(doc, /--doctor/, `${label} must instruct running --doctor first`);
+    assert.match(doc, /403[\s\S]{0,260}"tui"/i, `${label} must map 403 client checks to transport "tui"`);
+    assert.match(doc, /spoof/i, `${label} must forbid spoofing headers or client identity`);
+    assert.match(doc, /404[\s\S]{0,200}fallbackModels/i, `${label} must document 404 fallbackModels rotation`);
+    assert.match(doc, /explicit[\s\S]{0,80}model[\s\S]{0,80}(?:never|not)[\s\S]{0,40}rotat|never rotate[\s\S]{0,80}explicit[\s\S]{0,40}model/i, `${label} must forbid rotating explicit model overrides`);
+    assert.match(doc, /429[\s\S]{0,160}cooldown/i, `${label} must rely on 429 key-pool cooldown`);
+    assert.match(doc, /actual[\s\S]{0,60}model[\s\S]{0,60}transport|model[\s\S]{0,30}transport[\s\S]{0,60}actually ran/i, `${label} must require reporting actual model and transport`);
+    assert.match(doc, /credentials/i, `${label} must limit user escalation to credentials/account/payment or total failure`);
+    assert.match(doc, /both transports[\s\S]{0,80}all configured models/i, `${label} must specify total-failure escalation`);
+    assert.match(doc, /providers\.json[\s\S]{0,120}(?:preserve|keep|intact|non-destructive)/i, `${label} must require non-destructive providers.json edits`);
+  }
+});
