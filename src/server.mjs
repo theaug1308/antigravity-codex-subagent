@@ -20,7 +20,8 @@ import {
   ROLE_EFFORT,
   summarizeLedgerData,
 } from "./ledger.mjs";
-import { ProviderRouter } from "./providers.mjs";
+import { ProviderRouter, resolveRotationStatePath } from "./providers.mjs";
+import { checkPtySupport, runTuiTurn } from "./tui.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -31,6 +32,7 @@ const USAGE_APP_MIME = "text/html;profile=mcp-app";
 const USAGE_APP_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "usage-app.html");
 const SANDBOXES = new Set(["read-only", "workspace-write"]);
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const THREAD_ACTIONS = new Set(["compact", "fork", "steer"]);
 const ROLES = Object.keys(ROLE_EFFORT);
 const SIDE_EFFECT_ITEM_TYPES = new Set(["fileChange", "commandExecution", "mcpToolCall", "dynamicToolCall"]);
 const MIN_TIMEOUT_MS = 5_000;
@@ -169,7 +171,7 @@ export const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Run an independent code review via `codex app-server` on a Git repository's uncommitted changes, branch diff, or commit. Defaults to role `reviewer` (`xhigh` effort). Uses `review/start` in `native` mode (default), or sends `git diff`/`git show` via `turn/start` in `diff` mode for providers that restrict `review/start`.",
+      "Run an independent code review on a Git repository's uncommitted changes, branch diff, or commit. Defaults to role `reviewer` (`xhigh` effort). On `app-server` providers uses `review/start` (`native`, default) or `git diff`/`git show` (`diff`). On `tui` providers runs an agentic read-only TUI review when `mode` is omitted (labelled `[Review Mode: agentic-tui]`), or pre-collected `diff` mode when explicitly requested.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -180,7 +182,7 @@ export const TOOLS = [
         mode: {
           type: "string",
           enum: ["native", "diff"],
-          description: "Review transport: `native` (`review/start`, default) or `diff` (`git diff`/`git show` via `turn/start`).",
+          description: "Review mode: `native` (`review/start`, app-server only) or `diff` (`git diff`/`git show`). Omit on `tui` providers for agentic read-only review.",
         },
         prompt: { type: "string", description: "Custom review instructions." },
         uncommitted: { type: "boolean", description: "Review staged, unstaged, and untracked changes (default true)." },
@@ -188,6 +190,34 @@ export const TOOLS = [
         commit: { type: "string", description: "Review a specific commit SHA (mutually exclusive with `base`)." },
         model: { type: "string", description: "Optional model override." },
         timeout_ms: { type: "number", description: "Review timeout in ms (5000..600000, default 180000)." },
+      },
+    },
+  },
+  {
+    name: "codex_thread",
+    description:
+      "Manage an existing app-server Codex thread: `compact` context in place (reports before/after context token usage when available), `fork` a persisted (`ephemeral: false`) thread into a new thread_id without altering the original, or `steer` an in-flight turn with an additional instruction without cancelling it.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["action", "thread_id"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["compact", "fork", "steer"],
+          description: "Thread operation: `compact`, `fork`, or `steer`.",
+        },
+        thread_id: { type: "string", description: "Target thread_id from a prior codex_exec call." },
+        prompt: { type: "string", description: "Additional steering instruction (required for `steer`)." },
+        cwd: { type: "string", description: "Optional working directory override (for `fork`)." },
+        sandbox: {
+          type: "string",
+          enum: ["read-only", "workspace-write"],
+          description: "Optional sandbox override (for `fork`).",
+        },
+        model: { type: "string", description: "Optional model override (for `fork`)." },
+        ephemeral: { type: "boolean", description: "Whether the forked thread is ephemeral (for `fork`)." },
+        timeout_ms: { type: "number", description: "Operation timeout in ms (5000..600000)." },
       },
     },
   },
@@ -454,6 +484,85 @@ async function collectGitReviewPrompt(cwd, target, extraPrompt) {
   return `${instructions}\nDo not run commands or modify files; review the provided diff directly.\n\nTarget: ${label}\n\n\`\`\`diff\n${body}\n\`\`\`${truncatedNote}`;
 }
 
+export function validateThreadArgs(args = {}, env = process.env) {
+  const action = typeof args.action === "string" ? args.action.trim() : "";
+  if (!THREAD_ACTIONS.has(action)) {
+    throw new Error(`Invalid thread action "${action}". Allowed: compact, fork, steer.`);
+  }
+  const threadId = typeof args.thread_id === "string" ? args.thread_id.trim() : "";
+  if (!threadId) {
+    throw new Error("`thread_id` must be a non-empty string.");
+  }
+  let prompt = null;
+  if (action === "steer") {
+    if (typeof args.prompt !== "string" || !args.prompt.trim()) {
+      throw new Error("`prompt` must be a non-empty string when action is `steer`.");
+    }
+    prompt = args.prompt;
+  }
+  let cwd = null;
+  if (args.cwd !== undefined) {
+    cwd = resolveDir(args.cwd, true);
+  }
+  let sandbox = null;
+  if (args.sandbox !== undefined) {
+    if (!SANDBOXES.has(args.sandbox)) {
+      throw new Error(`Invalid sandbox "${args.sandbox}". Allowed: read-only, workspace-write.`);
+    }
+    sandbox = args.sandbox;
+  }
+  const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : null;
+  const ephemeral = typeof args.ephemeral === "boolean" ? args.ephemeral : undefined;
+  const defaultTimeout =
+    action === "compact"
+      ? clampTimeout(Number(env.CODEX_TIMEOUT_MS) || 180_000)
+      : CONTROL_RPC_TIMEOUT_MS;
+  return {
+    action,
+    threadId,
+    prompt,
+    cwd,
+    sandbox,
+    model,
+    ephemeral,
+    timeoutMs: clampTimeout(args.timeout_ms, defaultTimeout),
+  };
+}
+
+async function assertGitRepo(cwd) {
+  try {
+    const res = await runGitBounded(["rev-parse", "--is-inside-work-tree"], cwd, 1024);
+    if (res.stdout.trim() === "true") return;
+  } catch {
+    // Fall through to unified error below.
+  }
+  throw new Error(`Directory is not a Git repository: ${cwd}`);
+}
+
+export function buildAgenticTuiReviewPrompt(target, extraPrompt) {
+  if (target.type === "custom") {
+    return `${target.instructions}\n\nWork strictly read-only. Do not modify any files. Report concrete findings with severity, file paths, and line numbers.`;
+  }
+  let scope;
+  if (target.type === "commit") {
+    scope = `Inspect commit ${JSON.stringify(target.sha)} using \`git show --no-color ${JSON.stringify(target.sha)}\`.`;
+  } else if (target.type === "baseBranch") {
+    scope = `Inspect the branch diff against ${JSON.stringify(target.branch)} using \`git diff --no-color ${JSON.stringify(`${target.branch}...HEAD`)}\`.`;
+  } else {
+    scope =
+      "Inspect all uncommitted changes in the working tree: run `git status --short`, `git diff --no-color`, `git diff --no-color --cached`, and list/read untracked files via `git ls-files --others --exclude-standard`.";
+  }
+  const lines = [
+    "Perform an independent read-only code review of the repository.",
+    scope,
+    "Open related files beyond the diff hunks as needed to check callers, types, invariants, error handling, security, and tests.",
+    "Do not modify any files.",
+    "Report concrete, actionable findings ordered by severity (High / Medium / Low) with file paths and line numbers, or state clearly if no actionable issues were found.",
+  ];
+  if (extraPrompt) lines.push(`Additional focus: ${extraPrompt}`);
+  return lines.join("\n");
+}
+
 function resolveDir(raw, required) {
   if (!raw) {
     if (required) throw new Error("`cwd` is required.");
@@ -554,6 +663,7 @@ export class CodexAppServer {
     this.turns = new Map();
     this.threadMeta = new Map();
     this.threadTokenTotals = new Map();
+    this.threadLastUsage = new Map();
     this.retiredTurnIds = new Set();
     this.seenObservations = new Set();
     this.stderrTail = "";
@@ -566,6 +676,7 @@ export class CodexAppServer {
       const oldest = this.threadMeta.keys().next().value;
       this.threadMeta.delete(oldest);
       this.threadTokenTotals.delete(oldest);
+      this.threadLastUsage.delete(oldest);
     }
   }
 
@@ -575,6 +686,15 @@ export class CodexAppServer {
     this.threadTokenTotals.set(threadId, total);
     while (this.threadTokenTotals.size > MAX_THREAD_META) {
       this.threadTokenTotals.delete(this.threadTokenTotals.keys().next().value);
+    }
+  }
+
+  #rememberLastUsage(threadId, last) {
+    if (!threadId || !last || typeof last !== "object") return;
+    if (this.threadLastUsage.has(threadId)) this.threadLastUsage.delete(threadId);
+    this.threadLastUsage.set(threadId, last);
+    while (this.threadLastUsage.size > MAX_THREAD_META) {
+      this.threadLastUsage.delete(this.threadLastUsage.keys().next().value);
     }
   }
 
@@ -637,6 +757,7 @@ export class CodexAppServer {
       this.ready = null;
       this.threadMeta.clear();
       this.threadTokenTotals.clear();
+      this.threadLastUsage.clear();
       this.retiredTurnIds.clear();
       const stderrSnippet = this.router.redact(this.stderrTail.trim().split(/\r?\n/).slice(-3).join(" | "));
       const err =
@@ -683,6 +804,7 @@ export class CodexAppServer {
         this.ready = null;
         this.threadMeta.clear();
         this.threadTokenTotals.clear();
+        this.threadLastUsage.clear();
         this.retiredTurnIds.clear();
         for (const [, p] of this.pending) {
           clearTimeout(p.timer);
@@ -792,7 +914,10 @@ export class CodexAppServer {
     if (eventTurnId && this.retiredTurnIds.has(eventTurnId)) return;
     if (tracker.turnId && eventTurnId && eventTurnId !== tracker.turnId) return;
 
-    if (msg.method === "item/agentMessage/delta" && typeof params.delta === "string") {
+    if (msg.method === "turn/started") {
+      tracker.sawTurnStarted = true;
+      if (!tracker.turnId && eventTurnId) tracker.setTurnId(eventTurnId);
+    } else if (msg.method === "item/agentMessage/delta" && typeof params.delta === "string") {
       if (tracker.deltas.length < MAX_OUTPUT_CHARS) {
         tracker.deltas += params.delta.slice(0, MAX_OUTPUT_CHARS - tracker.deltas.length);
       }
@@ -818,10 +943,25 @@ export class CodexAppServer {
         tracker.latestTotal = params.tokenUsage.total;
       }
       if (params.tokenUsage.last && typeof params.tokenUsage.last === "object") {
+        tracker.latestLast = params.tokenUsage.last;
         tracker.accumulatedLast = addTokenUsage(tracker.accumulatedLast, params.tokenUsage.last);
       }
     } else if (msg.method === "thread/compacted") {
       tracker.compacted = true;
+      if (tracker.resolveOnCompacted && !tracker.sawTurnStarted) {
+        setTimeout(() => {
+          if (this.turns.get(threadId) !== tracker) return;
+          if (tracker.latestTotal) this.#rememberTokenTotal(threadId, tracker.latestTotal);
+          if (tracker.latestLast) this.#rememberLastUsage(threadId, tracker.latestLast);
+          tracker.resolve({
+            text: "",
+            tokenUsage: tracker.accumulatedLast,
+            lastUsage: tracker.latestLast,
+            totalUsage: tracker.latestTotal,
+            compacted: true,
+          });
+        }, 50).unref();
+      }
     } else if (msg.method === "error") {
       tracker.lastError = params.error?.message || params.message || JSON.stringify(params);
       tracker.willRetry = Boolean(params.willRetry);
@@ -857,6 +997,9 @@ export class CodexAppServer {
       } else {
         tokenUsage = tracker.accumulatedLast;
       }
+      if (tracker.latestLast) {
+        this.#rememberLastUsage(threadId, tracker.latestLast);
+      }
       const fromTurn = Array.isArray(turn.items)
         ? turn.items.map(formatItemText).filter(Boolean).join("\n\n")
         : "";
@@ -865,11 +1008,17 @@ export class CodexAppServer {
         fromTurn.trim() ||
         tracker.deltas.trim() ||
         "(Codex completed with empty output)";
-      tracker.resolve({ text, tokenUsage, compacted: tracker.compacted });
+      tracker.resolve({
+        text,
+        tokenUsage,
+        lastUsage: tracker.latestLast,
+        totalUsage: tracker.latestTotal,
+        compacted: tracker.compacted,
+      });
     }
   }
 
-  runTurn(threadId, startRpc, timeoutMs) {
+  runTurn(threadId, startRpc, timeoutMs, options = {}) {
     if (this.turns.has(threadId)) {
       return Promise.reject(new Error(`Thread ${threadId} already has an active turn.`));
     }
@@ -878,12 +1027,17 @@ export class CodexAppServer {
       let settled = false;
       let startSent = false;
       let activeTurnId = null;
+      let resolveTurnIdWaiter = null;
+      const turnIdReady = new Promise((res) => {
+        resolveTurnIdWaiter = res;
+      });
 
       const cleanup = () => {
         clearTimeout(timer);
         if (this.turns.get(threadId) === tracker) {
           this.turns.delete(threadId);
         }
+        resolveTurnIdWaiter?.(null);
       };
 
       const finish = (ok, value) => {
@@ -896,11 +1050,21 @@ export class CodexAppServer {
 
       const tracker = {
         turnId: null,
+        turnIdReady,
+        setTurnId: (id) => {
+          if (!id) return;
+          activeTurnId = id;
+          tracker.turnId = id;
+          resolveTurnIdWaiter?.(id);
+        },
+        sawTurnStarted: false,
+        resolveOnCompacted: Boolean(options.resolveOnCompacted),
         items: [],
         itemChars: 0,
         deltas: "",
         baseTotal: this.threadTokenTotals.get(threadId) || null,
         latestTotal: null,
+        latestLast: null,
         accumulatedLast: null,
         hadSideEffects: false,
         lastError: "",
@@ -937,8 +1101,7 @@ export class CodexAppServer {
               }
               return;
             }
-            activeTurnId = turnId;
-            tracker.turnId = turnId;
+            if (turnId) tracker.setTurnId(turnId);
           },
           (err) => {
             finish(false, err);
@@ -967,6 +1130,8 @@ export class CodexAppServer {
     const record = buildUsageRecord({
       provider: providerMeta?.name,
       model: providerMeta?.model,
+      rotatedFrom: providerMeta?.rotatedFromModel ?? null,
+      transport: providerMeta?.transport ?? "app-server",
       role,
       effort,
       tokenUsage,
@@ -981,10 +1146,12 @@ export class CodexAppServer {
 
   async exec(rawArgs) {
     const cfg = validateExecArgs(rawArgs, this.env);
-    await this.ensureStarted();
 
     const pinnedMeta = cfg.threadId ? this.threadMeta.get(cfg.threadId) : null;
     const preferredProvider = cfg.provider || pinnedMeta?.providerId || null;
+    if (this.router.getTransport(preferredProvider) !== "tui") {
+      await this.ensureStarted();
+    }
     const effectiveModel = cfg.model ?? (this.router.enabled ? null : this.env.CODEX_DEFAULT_MODEL ?? null);
     const preferredSlotIdx =
       pinnedMeta && (!cfg.provider || cfg.provider === pinnedMeta.providerId) ? pinnedMeta.slotIdx : null;
@@ -995,12 +1162,65 @@ export class CodexAppServer {
       preferredProvider,
       effectiveModel,
       async ({ threadOverride, providerMeta: meta, rotated }) => {
+        if (meta.transport === "tui") {
+          let resumeThreadId = null;
+          let threadResetNotice = null;
+          if (cfg.threadId && !rotated) {
+            const sameTransport = pinnedMeta && pinnedMeta.transport === "tui";
+            const sameProvider = sameTransport && pinnedMeta.providerId === meta.id;
+            const sameSlot = sameTransport && pinnedMeta.slotIdx === meta.slotIdx;
+            if (!sameTransport || !sameProvider || !sameSlot) {
+              const reason = !sameTransport
+                ? "previous session used a different transport or is not tracked"
+                : !sameProvider
+                  ? `provider changed (${pinnedMeta.providerId} -> ${meta.id})`
+                  : "active API key slot changed";
+              threadResetNotice = `[Routing Notice] Started new TUI session on "${meta.name}" because thread ${cfg.threadId} could not be reused (${reason}).`;
+            } else {
+              resumeThreadId = cfg.threadId;
+            }
+          } else if (rotated && cfg.threadId) {
+            threadResetNotice = `[Routing Notice] Started new TUI session on "${meta.name}" because previous thread ${cfg.threadId} could not continue on its original key/provider/model.`;
+          }
+
+          const tuiRes = await runTuiTurn({
+            prompt: cfg.prompt,
+            cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta?.cwd || cfg.cwd,
+            sandbox: cfg.sandbox,
+            effort: cfg.effort,
+            model: threadOverride.model || meta.model,
+            providerMeta: meta,
+            resumeThreadId,
+            timeoutMs: cfg.timeoutMs,
+            env: this.env,
+            childEnv: this.router.childEnv,
+            resolveSpawn: resolveCodexSpawn,
+          });
+          if (tuiRes.model) meta.model = tuiRes.model;
+          const activeThreadId = tuiRes.threadId || resumeThreadId || `tui_${Date.now()}`;
+          this.#rememberThread(activeThreadId, {
+            providerId: meta.id,
+            slotIdx: meta.slotIdx,
+            cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta?.cwd || cfg.cwd,
+            sandbox: cfg.sandbox,
+            ephemeral: false,
+            transport: "tui",
+          });
+          return {
+            threadId: activeThreadId,
+            text: tuiRes.text,
+            tokenUsage: tuiRes.tokenUsage,
+            compacted: false,
+            resetNotice: threadResetNotice,
+          };
+        }
+
         await this.ensureStarted();
         let activeThreadId = null;
         let threadResetNotice = null;
 
         if (cfg.threadId && !rotated) {
-          const sameProcess = pinnedMeta && pinnedMeta.processGen === this.processGen;
+          const sameProcess = pinnedMeta && pinnedMeta.transport !== "tui" && pinnedMeta.processGen === this.processGen;
           const sameProvider = sameProcess && pinnedMeta.providerId === meta.id;
           const sameSlot = sameProcess && pinnedMeta.slotIdx === meta.slotIdx;
           if (!sameProcess || !sameProvider || !sameSlot) {
@@ -1017,6 +1237,8 @@ export class CodexAppServer {
               slotIdx: meta.slotIdx,
               cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta.cwd,
               sandbox: cfg.sandbox,
+              ephemeral: pinnedMeta.ephemeral,
+              transport: "app-server",
             });
           }
         } else if (rotated && cfg.threadId) {
@@ -1042,6 +1264,8 @@ export class CodexAppServer {
             slotIdx: meta.slotIdx,
             cwd: cfg.cwd,
             sandbox: cfg.sandbox,
+            ephemeral: cfg.ephemeral,
+            transport: "app-server",
           });
         }
 
@@ -1069,6 +1293,7 @@ export class CodexAppServer {
           if (err?.timedOut) {
             this.threadMeta.delete(activeThreadId);
             this.threadTokenTotals.delete(activeThreadId);
+            this.threadLastUsage.delete(activeThreadId);
           }
           throw err;
         }
@@ -1103,16 +1328,55 @@ export class CodexAppServer {
 
   async review(rawArgs) {
     const cfg = validateReviewArgs(rawArgs, this.env);
-    await this.ensureStarted();
+    if (this.router.getTransport(cfg.provider) !== "tui") {
+      await this.ensureStarted();
+    }
     const effectiveModel = cfg.model ?? (this.router.enabled ? null : this.env.CODEX_DEFAULT_MODEL ?? null);
     let cachedDiffPrompt = null;
 
-    const { text, tokenUsage, compacted, notices, providerMeta } = await this.router.execute(
+    const { text, tokenUsage, compacted, notices, providerMeta, reviewLabel } = await this.router.execute(
       cfg.provider,
       effectiveModel,
       async ({ threadOverride, providerMeta: meta }) => {
+        const modeInfo = this.router.resolveReviewModeInfo(meta?.id ?? cfg.provider, cfg.mode, this.env);
+
+        if (meta.transport === "tui") {
+          if (modeInfo.explicit && modeInfo.mode === "native") {
+            throw new Error(
+              `Review mode "native" (review/start) is not supported for transport "tui". Omit mode for agentic TUI review, pass mode "diff", or use transport "app-server".`,
+            );
+          }
+          if (cfg.target.type !== "custom") {
+            await assertGitRepo(cfg.cwd);
+          }
+          const isDiff = modeInfo.mode === "diff";
+          const reviewPrompt = isDiff
+            ? (cachedDiffPrompt ??= await collectGitReviewPrompt(cfg.cwd, cfg.target, cfg.extraPrompt))
+            : buildAgenticTuiReviewPrompt(cfg.target, cfg.extraPrompt);
+
+          const tuiRes = await runTuiTurn({
+            prompt: reviewPrompt,
+            cwd: cfg.cwd,
+            sandbox: "read-only",
+            effort: cfg.effort,
+            model: threadOverride.model || meta.model,
+            providerMeta: meta,
+            timeoutMs: cfg.timeoutMs,
+            env: this.env,
+            childEnv: this.router.childEnv,
+            resolveSpawn: resolveCodexSpawn,
+          });
+          if (tuiRes.model) meta.model = tuiRes.model;
+          return {
+            text: tuiRes.text,
+            tokenUsage: tuiRes.tokenUsage,
+            compacted: false,
+            reviewLabel: isDiff ? null : "[Review Mode: agentic-tui]",
+          };
+        }
+
         await this.ensureStarted();
-        const reviewMode = this.router.resolveReviewMode(meta?.id ?? cfg.provider, cfg.mode, this.env);
+        const reviewMode = modeInfo.mode;
         const diffPrompt =
           reviewMode === "diff"
             ? (cachedDiffPrompt ??= await collectGitReviewPrompt(cfg.cwd, cfg.target, cfg.extraPrompt))
@@ -1138,7 +1402,7 @@ export class CodexAppServer {
         if (!threadId) throw new Error("Codex app-server did not return a thread id.");
         try {
           if (reviewMode === "diff") {
-            return await this.runTurn(
+            const turnRes = await this.runTurn(
               threadId,
               () =>
                 this.rpc(
@@ -1155,15 +1419,18 @@ export class CodexAppServer {
                 ),
               cfg.timeoutMs,
             );
+            return { ...turnRes, reviewLabel: null };
           }
-          return await this.runTurn(
+          const turnRes = await this.runTurn(
             threadId,
             () => this.rpc("review/start", { threadId, target: cfg.target }, cfg.timeoutMs),
             cfg.timeoutMs,
           );
+          return { ...turnRes, reviewLabel: null };
         } finally {
           this.threadMeta.delete(threadId);
           this.threadTokenTotals.delete(threadId);
+          this.threadLastUsage.delete(threadId);
         }
       },
       { allowAmbiguousFallback: true },
@@ -1178,11 +1445,145 @@ export class CodexAppServer {
       compacted,
       resetOrRotated: notices.length > 0,
     });
+    const safeText = this.router.redact(text);
+    const headerLines = [...notices, ...(reviewLabel ? [reviewLabel] : [])];
     const parts = [];
-    if (notices.length) parts.push(notices.join("\n"));
-    parts.push(text);
+    if (headerLines.length) parts.push(headerLines.join("\n"));
+    parts.push(safeText);
     if (usageLines.length) parts.push(usageLines.join("\n"));
     return parts.join("\n\n");
+  }
+
+  async threadAction(rawArgs) {
+    const cfg = validateThreadArgs(rawArgs, this.env);
+    const meta = this.threadMeta.get(cfg.threadId) || null;
+    const inferredTransport =
+      meta?.transport ??
+      (!this.turns.has(cfg.threadId) && this.router.enabled ? this.router.getTransport(null) : "app-server");
+
+    if (cfg.action === "compact") {
+      if (meta?.transport === "tui" || (!meta && inferredTransport === "tui")) {
+        throw new Error(
+          `Thread compaction is not supported for transport "tui". Use transport "app-server" to compact threads.`,
+        );
+      }
+      if (!meta || meta.processGen !== this.processGen || !this.child) {
+        throw new Error(`Thread "${cfg.threadId}" is not loaded in the active app-server process and cannot be compacted.`);
+      }
+      const beforeLast = this.threadLastUsage.get(cfg.threadId) || null;
+      const beforeTotal = this.threadTokenTotals.get(cfg.threadId) || null;
+      const turnRes = await this.runTurn(
+        cfg.threadId,
+        () => this.rpc("thread/compact/start", { threadId: cfg.threadId }, cfg.timeoutMs),
+        cfg.timeoutMs,
+        { resolveOnCompacted: true },
+      );
+      const afterLast = turnRes.lastUsage || this.threadLastUsage.get(cfg.threadId) || null;
+      const afterTotal = turnRes.totalUsage || this.threadTokenTotals.get(cfg.threadId) || null;
+      const lines = [`[thread_id: ${cfg.threadId}]`, "Thread compacted in place."];
+      if (beforeLast || afterLast) {
+        const b = beforeLast?.inputTokens ?? "N/A";
+        const a = afterLast?.inputTokens ?? "N/A";
+        lines.push(`[Compaction] context_input_tokens: before=${b} -> after=${a}`);
+      } else if (beforeTotal || afterTotal) {
+        const b = beforeTotal?.inputTokens ?? "N/A";
+        const a = afterTotal?.inputTokens ?? "N/A";
+        lines.push(`[Compaction] total_input_tokens: before=${b} -> after=${a}`);
+      } else {
+        lines.push("[Compaction] token usage before/after: unavailable");
+      }
+      return lines.join("\n");
+    }
+
+    if (cfg.action === "fork") {
+      if (meta?.transport === "tui" || (!meta && inferredTransport === "tui")) {
+        throw new Error(
+          `Thread fork is not supported for transport "tui". Use transport "app-server" to fork threads.`,
+        );
+      }
+      if (meta?.ephemeral === true) {
+        throw new Error(
+          `Cannot fork ephemeral thread "${cfg.threadId}" (no persisted rollout on disk). Start forkable threads with codex_exec({ ephemeral: false, ... }).`,
+        );
+      }
+      await this.ensureStarted();
+      const forkParams = {
+        threadId: cfg.threadId,
+        approvalPolicy: "never",
+        ...(cfg.cwd ? { cwd: cfg.cwd } : {}),
+        ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
+        ...(cfg.ephemeral !== undefined ? { ephemeral: cfg.ephemeral } : meta ? { ephemeral: meta.ephemeral } : {}),
+      };
+      if (meta?.providerId && this.router.enabled && this.router.providers.has(meta.providerId)) {
+        const provider = this.router.providers.get(meta.providerId);
+        const slotIdx = meta.slotIdx < provider.slots.length ? meta.slotIdx : this.router.getActiveSlotIdx(meta.providerId);
+        if (provider.slots.length) {
+          Object.assign(forkParams, this.router.buildThreadOverride(provider, slotIdx, cfg.model || this.router.getActiveModel(meta.providerId)));
+        }
+      } else if (cfg.model) {
+        forkParams.model = cfg.model;
+      }
+
+      let res;
+      try {
+        res = await this.rpc("thread/fork", forkParams, cfg.timeoutMs);
+      } catch (err) {
+        if (/no rollout found/i.test(err?.message || "")) {
+          throw new Error(
+            `Cannot fork thread "${cfg.threadId}": no persisted rollout on disk. Start forkable threads with codex_exec({ ephemeral: false, ... }).`,
+            { cause: err },
+          );
+        }
+        throw err;
+      }
+      const newThreadId = res?.thread?.id;
+      if (!newThreadId) throw new Error("Codex app-server did not return a forked thread id.");
+      this.#rememberThread(newThreadId, {
+        providerId: meta?.providerId ?? (this.router.enabled ? this.router.defaultProvider : "codex-default"),
+        slotIdx: meta?.slotIdx ?? 0,
+        cwd: cfg.cwd || meta?.cwd || process.cwd(),
+        sandbox: cfg.sandbox || meta?.sandbox || "read-only",
+        ephemeral: cfg.ephemeral ?? meta?.ephemeral ?? false,
+        transport: "app-server",
+      });
+      const prevTotal = this.threadTokenTotals.get(cfg.threadId);
+      if (prevTotal) this.#rememberTokenTotal(newThreadId, { ...prevTotal });
+      const prevLast = this.threadLastUsage.get(cfg.threadId);
+      if (prevLast) this.#rememberLastUsage(newThreadId, { ...prevLast });
+      return `[thread_id: ${newThreadId}]\n\nForked from thread ${cfg.threadId}. Original thread remains unchanged and usable.`;
+    }
+
+    // action === "steer"
+    if (meta?.transport === "tui" || (!meta && !this.turns.has(cfg.threadId) && inferredTransport === "tui")) {
+      throw new Error(
+        `Mid-turn steering is not supported for transport "tui". Use transport "app-server" to steer a running turn.`,
+      );
+    }
+    const tracker = this.turns.get(cfg.threadId);
+    if (!tracker) {
+      throw new Error(`No active turn on thread "${cfg.threadId}" to steer.`);
+    }
+    let expectedTurnId = tracker.turnId;
+    if (!expectedTurnId) {
+      expectedTurnId = await Promise.race([
+        tracker.turnIdReady,
+        new Promise((res) => setTimeout(() => res(null), Math.min(2_000, cfg.timeoutMs))),
+      ]);
+    }
+    if (!expectedTurnId) {
+      throw new Error(`Active turn on thread "${cfg.threadId}" is not ready to steer yet.`);
+    }
+    const res = await this.rpc(
+      "turn/steer",
+      {
+        threadId: cfg.threadId,
+        expectedTurnId,
+        input: [{ type: "text", text: cfg.prompt }],
+      },
+      cfg.timeoutMs,
+    );
+    const steeredTurnId = res?.turnId || expectedTurnId;
+    return `[thread_id: ${cfg.threadId}]\n\nSteered active turn ${steeredTurnId} without cancelling it.`;
   }
 
   close() {
@@ -1193,6 +1594,7 @@ export class CodexAppServer {
     this.ready = null;
     this.threadMeta.clear();
     this.threadTokenTotals.clear();
+    this.threadLastUsage.clear();
     this.retiredTurnIds.clear();
   }
 }
@@ -1239,17 +1641,43 @@ export async function runDoctor(env = process.env) {
         ok: true,
         detail: `default=${router.defaultProvider} fallback=[${router.fallbackOrder.join(", ")}]`,
       });
+      let usesTui = false;
       for (const [id, p] of router.providers) {
+        if (p.transport === "tui") usesTui = true;
         const envStatus = p.envNames
           .map((n) => `${n}=${typeof env[n] === "string" && env[n].trim() ? "set" : "missing"}`)
           .join(", ");
-        const reviewMode = router.resolveReviewMode(id, null, env);
+        const modeInfo = router.resolveReviewModeInfo(id, null, env);
+        const reviewMode = p.transport === "tui" && !modeInfo.explicit ? "agentic-tui" : modeInfo.mode;
+        const avail = router.getModelAvailability(id);
+        const modelsSummary = avail
+          ? avail.models
+              .map((m) => {
+                if (!m.available) return `${m.model} (unavailable today)`;
+                if (m.model === avail.activeModel) return `${m.model} (active)`;
+                return `${m.model} (standby)`;
+              })
+              .join(", ")
+          : p.model;
         const ok = p.slots.length > 0;
         if (!ok) hasError = true;
         checks.push({
           name: `provider:${id}`,
           ok,
-          detail: `model=${p.model} wire=${p.wireApi} reviewMode=${reviewMode} pricing=${p.pricing ? "configured" : "none"} env=[${envStatus}]`,
+          detail: `transport=${p.transport} models=[${modelsSummary}] wire=${p.wireApi} reviewMode=${reviewMode} pricing=${p.pricing ? "configured" : "none"} env=[${envStatus}]`,
+        });
+      }
+      if (usesTui) {
+        const ptyCheck = checkPtySupport(env);
+        if (!ptyCheck.ok) hasError = true;
+        checks.push({ name: "pty", ok: ptyCheck.ok, detail: ptyCheck.detail });
+      }
+      const rotPath = resolveRotationStatePath(env);
+      if (rotPath) {
+        checks.push({
+          name: "rotation_state",
+          ok: true,
+          detail: existsSync(rotPath) ? `loaded (${rotPath})` : `none (${rotPath})`,
         });
       }
     }
@@ -1351,6 +1779,7 @@ export function createMcpHandler(env = process.env) {
         let text;
         if (params?.name === "codex_exec") text = await backend.exec(params.arguments);
         else if (params?.name === "codex_review") text = await backend.review(params.arguments);
+        else if (params?.name === "codex_thread") text = await backend.threadAction(params.arguments);
         else if (params?.name === "codex_ledger") {
           const poolHealth = router.enabled ? router.getPoolHealth() : [];
           const limit = params.arguments?.limit;
