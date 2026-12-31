@@ -66,6 +66,8 @@ export function resolveLedgerPath(env = process.env) {
 export function buildUsageRecord({
   provider,
   model,
+  rotatedFrom = null,
+  transport = "app-server",
   role,
   effort,
   tokenUsage,
@@ -104,6 +106,8 @@ export function buildUsageRecord({
     timestamp: new Date().toISOString(),
     provider: provider || "codex-default",
     model: model || "default",
+    rotatedFrom: typeof rotatedFrom === "string" && rotatedFrom.trim() ? rotatedFrom.trim() : null,
+    transport: transport === "tui" ? "tui" : "app-server",
     role: role || null,
     effort: effort || "default",
     inputTokens,
@@ -128,8 +132,10 @@ export function formatUsageLines(record) {
     record.estimatedCost !== null
       ? ` est_cost=$${record.estimatedCost.toFixed(4)}${record.estimatedSavings > 0 ? ` saved=$${record.estimatedSavings.toFixed(4)}` : ""}`
       : "";
+  const rotatedTag = record.rotatedFrom ? ` rotated_from=${record.rotatedFrom}` : "";
+  const transportTag = ` transport=${record.transport || "app-server"}`;
   const lines = [
-    `[Usage] provider=${record.provider} model=${record.model}${record.role ? ` role=${record.role}` : ""} effort=${record.effort} input=${record.inputTokens} (cached=${record.cachedInputTokens}, uncached=${record.uncachedInputTokens}, cache_hit=${pct})${baselineTag} output=${record.outputTokens}${costTag}`,
+    `[Usage] provider=${record.provider} model=${record.model}${rotatedTag}${transportTag}${record.role ? ` role=${record.role}` : ""} effort=${record.effort} input=${record.inputTokens} (cached=${record.cachedInputTokens}, uncached=${record.uncachedInputTokens}, cache_hit=${pct})${baselineTag} output=${record.outputTokens}${costTag}`,
   ];
   if (record.lowCacheWarning) {
     const thrPct = `${((record.cacheWarnThreshold ?? CACHE_HIT_WARN_THRESHOLD) * 100).toFixed(0)}%`;
@@ -162,7 +168,13 @@ function formatPoolHealthLines(poolHealth) {
           })
           .join(", ")
       : "no key set";
-    lines.push(`- ${p.id} (${p.model}, ${p.wireApi}): ${slotText}`);
+    const activeModel = p.activeModel || p.model;
+    const transportPart = p.transport && p.transport !== "app-server" ? `, ${p.transport}` : "";
+    const unavailPart =
+      Array.isArray(p.unavailableModelsToday) && p.unavailableModelsToday.length
+        ? ` [unavailable today: ${p.unavailableModelsToday.join(", ")}]`
+        : "";
+    lines.push(`- ${p.id} (${activeModel}, ${p.wireApi}${transportPart}): ${slotText}${unavailPart}`);
   }
   return lines;
 }
@@ -275,7 +287,9 @@ export function formatLedgerSummary(data, format = "text") {
     const pct = r.cacheHitRate === null || r.cacheHitRate === undefined ? "N/A" : `${(r.cacheHitRate * 100).toFixed(1)}%`;
     const costBit = typeof r.estimatedCost === "number" && Number.isFinite(r.estimatedCost) ? ` cost=$${r.estimatedCost.toFixed(4)}` : "";
     const tag = r.isBaseline ? " [BASELINE]" : r.lowCacheWarning ? " [LOW CACHE]" : "";
-    return `- ${r.timestamp} | ${r.provider}/${r.model} | role=${r.role ?? "-"} effort=${r.effort} | in=${toSafeTokenInt(r.inputTokens)} (cached=${toSafeTokenInt(r.cachedInputTokens)}, uncached=${toSafeTokenInt(r.uncachedInputTokens)}, hit=${pct}) out=${toSafeTokenInt(r.outputTokens)}${costBit}${tag}`;
+    const rotBit = r.rotatedFrom ? ` (rotated_from=${r.rotatedFrom})` : "";
+    const transportBit = r.transport && r.transport !== "app-server" ? ` [${r.transport}]` : "";
+    return `- ${r.timestamp} | ${r.provider}/${r.model}${rotBit}${transportBit} | role=${r.role ?? "-"} effort=${r.effort} | in=${toSafeTokenInt(r.inputTokens)} (cached=${toSafeTokenInt(r.cachedInputTokens)}, uncached=${toSafeTokenInt(r.uncachedInputTokens)}, hit=${pct}) out=${toSafeTokenInt(r.outputTokens)}${costBit}${tag}`;
   });
 
   const out = [
