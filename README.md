@@ -318,6 +318,18 @@ Environment: `codex-cli 0.180.0`, `Node v24.13.1`, Windows, `role: "fixer"` (`ef
 
 **Honest takeaway:** On this endpoint, every minimal turn carried ~12.5k input tokens of Codex prompt/tool overhead, and prompt caching plateaued at **29.4%** from turn 3 onward (still **+3.4 pp** higher and **~27% faster** than turn 1). Actual cache hit rates depend heavily on the provider's prefix-caching policy — tune `CODEX_CACHE_WARN_THRESHOLD` (default `0.55`) to match your endpoint.
 
+## Troubleshooting
+
+When a `codex_exec` or `codex_review` call fails, follow this order (the bundled orchestrator skill and rule guide your agent through the same steps automatically):
+
+1. **Check status offline first:** Run `npx -y antigravity-codex-subagent --doctor` (or `node src/server.mjs --doctor`) to inspect each provider's `transport`, `fallbackModels`, and known daily model availability without spending quota.
+2. **HTTP `403` requiring the interactive client:** If an endpoint rejects `app-server` or headless `exec` with a client check, set `"transport": "tui"` on that provider in `providers.json` and retry once. Do not retry `app-server` in a loop or spoof client headers/identity.
+3. **HTTP `404` model not supported:** Add an ordered `"fallbackModels": ["..."]` list on the provider so the bridge rotates automatically and remembers unavailable models for the rest of the local day. Explicit `model` overrides on a call are never rotated.
+4. **HTTP `429` rate limit:** Let the bridge's key pool rotate keys and wait out cooldown ETAs; do not create extra keys or accounts to work around limits.
+5. **Verify what actually ran:** Check the `[Usage]` line or `codex_ledger` for the actual `model`, `rotated_from`, and `transport` rather than assuming defaults.
+6. **Edit `providers.json` safely:** Only update the needed field (`transport` or `fallbackModels`), keeping existing providers, `keyEnv` references, and unrelated settings intact.
+7. **Escalate only when stuck:** Stop and review credentials, account status, or billing—or inspect the exact quoted provider error—if both transports (`app-server` and `tui`) and all configured models fail.
+
 ## Tests & Verification
 
 ```sh

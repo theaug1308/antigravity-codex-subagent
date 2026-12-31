@@ -24,6 +24,18 @@ Coordinate work between your primary Antigravity model (Lead) and third-party mo
 4. **Review (`reviewer`):** Run `codex_review({ cwd, uncommitted: true })` to catch regressions. If the provider does not support or restricts `review/start`, pass `mode: "diff"` (or configure `"reviewMode": "diff"` in `providers.json` / `CODEX_REVIEW_MODE=diff`) so the bridge sends `git diff` / `git show` through `turn/start`.
 5. **Check spend (`codex_ledger`):** Call `codex_ledger({ limit: 10 })` when the user asks about token spend or cache hit efficiency.
 
+## Failure Recovery & Transport Self-Selection
+
+When `codex_exec` or `codex_review` fails, resolve the working transport and model yourself in this order instead of stopping to ask the user:
+
+1. **Diagnose first (`--doctor`):** Run `node src/server.mjs --doctor` (or `npx -y antigravity-codex-subagent --doctor`) and read the reported `transport`, `fallbackModels`, and known daily model availability before changing anything.
+2. **`403` client-check rejection on `app-server`:** If the provider rejects headless `app-server` / `exec` traffic and only accepts the official interactive client, update that provider in `providers.json` to `"transport": "tui"`, retry once, and report what changed. Do not retry `app-server` repeatedly, and never spoof headers or client identity.
+3. **`404` model-not-supported:** Rely on automatic `fallbackModels` rotation if configured. If `fallbackModels` is missing, add the provider's other known model to `fallbackModels` and retry once. Never rotate when the caller explicitly passed a `model` override.
+4. **`429` rate limit:** Rely on built-in key-pool rotation and cooldown backoff; never create new keys or accounts.
+5. **Report what actually ran:** Always state the `model` and `transport` reported in the tool's `[Usage]` line and `codex_ledger`, never assumed from config.
+6. **Non-destructive config edits:** When updating `providers.json`, preserve all existing providers, `keyEnv` references, and unrelated fields, and show the diff of what changed in your report to the user.
+7. **When to stop and ask the user:** Ask the user only for credentials, account creation, payment/billing, or when both transports (`app-server` and `tui`) and all configured models have failed. Always quote the real provider error when asking.
+
 ## Reporting Bridge Bugs
 
 Only for unexpected bugs in this bridge itself (protocol mismatch, `app-server` crash unrelated to provider/auth, or ledger calculation bug — **never** for provider `429`/`503`/`401`/`403`, missing API keys, or `ENOENT`):
