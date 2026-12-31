@@ -935,3 +935,279 @@ rl.on("line", (line) => {
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("runDoctor reports offline model availability from persisted rotation state without probing or mutating disk", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-doc-rot-"));
+  const rotPath = join(tempDir, "model-rotation.json");
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  await writeFile(
+    rotPath,
+    JSON.stringify({
+      p1: { "model-a": { date: today, reason: "404 model not supported" } },
+    }),
+    "utf8",
+  );
+  try {
+    const doc = await runDoctor({
+      ...process.env,
+      CODEX_LEDGER_FILE: "off",
+      CODEX_ROTATION_STATE_FILE: rotPath,
+      CODEX_PROVIDERS_JSON: JSON.stringify({
+        defaultProvider: "p1",
+        providers: {
+          p1: {
+            baseUrl: "https://a.example.com/v1",
+            wireApi: "responses",
+            transport: "tui",
+            model: "model-a",
+            fallbackModels: ["model-b", "model-c"],
+            keyEnv: "DOC_K",
+          },
+        },
+      }),
+      DOC_K: "doc_secret_12345",
+    });
+    assert.match(doc.output, /transport=tui/);
+    assert.match(doc.output, /models=\[model-a \(unavailable today\), model-b \(active\), model-c \(standby\)\]/);
+    assert.match(doc.output, /reviewMode=agentic-tui/);
+    assert.match(doc.output, /\[OK\] pty:/);
+    assert.ok(!doc.output.includes("doc_secret_12345"));
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("codex_thread supports compact (before/after tokens), fork (keeps original intact), steer (mid-turn without cancel), and rejects tui unsupported paths", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-thread-ops-"));
+  const mockPath = join(tempDir, "mock-thread-ops.mjs");
+
+  const mockScript = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+const histories = new Map();
+const activeTurns = new Map();
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "mock/4.0" } });
+  } else if (msg.method === "thread/start") {
+    const id = "thr_" + (++seq);
+    histories.set(id, []);
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "thread/fork") {
+    const src = msg.params.threadId;
+    const id = "thr_fork_" + (++seq);
+    histories.set(id, [...(histories.get(src) || [])]);
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "thread/compact/start") {
+    const { threadId } = msg.params;
+    const turnId = "compact_turn_" + (++seq);
+    send({ id: msg.id, result: {} });
+    send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+    send({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: 1500, cachedInputTokens: 200, outputTokens: 80 },
+          total: { inputTokens: 9500, cachedInputTokens: 1200, outputTokens: 280 },
+        },
+      },
+    });
+    send({ method: "item/completed", params: { threadId, turnId, item: { id: "cc1", type: "contextCompaction" } } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  } else if (msg.method === "turn/start") {
+    const { threadId, input } = msg.params;
+    const text = input[0].text;
+    const turnId = "turn_" + (++seq);
+    histories.get(threadId).push(text);
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+
+    if (text === "SLOW_STEERABLE") {
+      const steered = [];
+      const timer = setTimeout(() => {
+        activeTurns.delete(threadId);
+        send({
+          method: "item/completed",
+          params: { threadId, turnId, item: { type: "agentMessage", text: "finished_steered=" + steered.join("+") } },
+        });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+      }, 250);
+      activeTurns.set(threadId, { turnId, steered, timer });
+      return;
+    }
+
+    send({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: 8000, cachedInputTokens: 1000, outputTokens: 200 },
+          total: { inputTokens: 8000, cachedInputTokens: 1000, outputTokens: 200 },
+        },
+      },
+    });
+    send({
+      method: "item/completed",
+      params: { threadId, turnId, item: { type: "agentMessage", text: "hist=" + histories.get(threadId).join("|") } },
+    });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  } else if (msg.method === "turn/steer") {
+    const { threadId, expectedTurnId, input } = msg.params;
+    const active = activeTurns.get(threadId);
+    if (!active || active.turnId !== expectedTurnId) {
+      send({ id: msg.id, error: { code: -32600, message: "turn mismatch" } });
+      return;
+    }
+    active.steered.push(input[0].text);
+    send({ id: msg.id, result: { turnId: active.turnId } });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_FILE: "off",
+  });
+
+  try {
+    // 1. Start a persisted thread (ephemeral: false)
+    const t1 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "seed", ephemeral: false, cwd: tempDir } },
+    });
+    assert.equal(t1.result.isError, false);
+    const origId = t1.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+
+    // 2. Compact reports before (8000) -> after (1500) context input tokens
+    const comp = await handler.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "compact", thread_id: origId } },
+    });
+    assert.equal(comp.result.isError, false);
+    assert.match(comp.result.content[0].text, /before=8000 -> after=1500/);
+
+    // 3. Fork creates a new thread inheriting history while original stays unchanged and usable
+    const forked = await handler.handle({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "fork", thread_id: origId } },
+    });
+    assert.equal(forked.result.isError, false);
+    const forkId = forked.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    assert.notEqual(forkId, origId);
+
+    const onFork = await handler.handle({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "fork-branch", thread_id: forkId, cwd: tempDir } },
+    });
+    assert.match(onFork.result.content[0].text, /hist=seed\|fork-branch/);
+
+    const onOrig = await handler.handle({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "orig-branch", thread_id: origId, cwd: tempDir } },
+    });
+    assert.match(onOrig.result.content[0].text, /hist=seed\|orig-branch/);
+
+    // 4. Mid-turn steering sends extra instruction without cancelling the running turn
+    const slowPromise = handler.handle({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "SLOW_STEERABLE", thread_id: origId, cwd: tempDir } },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const steerRes = await handler.handle({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "steer", thread_id: origId, prompt: "also check edge cases" } },
+    });
+    assert.equal(steerRes.result.isError, false);
+    assert.match(steerRes.result.content[0].text, /Steered active turn/);
+
+    const slowDone = await slowPromise;
+    assert.equal(slowDone.result.isError, false);
+    assert.match(slowDone.result.content[0].text, /finished_steered=also check edge cases/);
+
+    // 5. Steering when no turn is active fails clearly
+    const idleSteer = await handler.handle({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "steer", thread_id: origId, prompt: "too late" } },
+    });
+    assert.equal(idleSteer.result.isError, true);
+    assert.match(idleSteer.result.content[0].text, /No active turn/);
+
+    // 6. Forking an ephemeral thread gives actionable guidance
+    const eph = await handler.handle({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "ephemeral-turn", cwd: tempDir } },
+    });
+    const ephId = eph.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    const ephFork = await handler.handle({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "fork", thread_id: ephId } },
+    });
+    assert.equal(ephFork.result.isError, true);
+    assert.match(ephFork.result.content[0].text, /ephemeral: false/);
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+
+  // 7. transport="tui" returns explicit unsupported errors for steer, compact, and fork (never faking them)
+  const tuiHandler = createMcpHandler({
+    ...process.env,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "t",
+      providers: {
+        t: { baseUrl: "https://t.example.com/v1", wireApi: "responses", transport: "tui", model: "m1", keyEnv: "TK" },
+      },
+    }),
+    TK: "tui_only_secret_123",
+  });
+  try {
+    for (const [action, extra] of [
+      ["steer", { prompt: "adjust" }],
+      ["compact", {}],
+      ["fork", {}],
+    ]) {
+      const res = await tuiHandler.handle({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "codex_thread", arguments: { action, thread_id: "tui-sess-1", ...extra } },
+      });
+      assert.equal(res.result.isError, true);
+      assert.match(res.result.content[0].text, /not supported for transport "tui"/);
+    }
+  } finally {
+    tuiHandler.close();
+  }
+});
