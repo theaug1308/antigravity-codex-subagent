@@ -789,7 +789,7 @@ export class ProviderRouter {
                 );
               }
               if (hasExplicitOverride) {
-                throw new Error(safeMsg);
+                throw new Error(safeMsg, rawErr?.cause ? { cause: rawErr.cause } : undefined);
               }
               const errToday = localDateKey(this.now());
               this.#markModelUnavailableToday(provider.id, effectiveModel, safeMsg, errToday);
@@ -816,7 +816,7 @@ export class ProviderRouter {
                 break;
               }
               if (candidates.length === 1 && configuredModels.length === 1) {
-                throw new Error(safeMsg);
+                throw new Error(safeMsg, rawErr?.cause ? { cause: rawErr.cause } : undefined);
               }
               break;
             }
@@ -884,7 +884,7 @@ export class ProviderRouter {
               break;
             }
 
-            throw new Error(safeMsg);
+            throw new Error(safeMsg, rawErr?.cause ? { cause: rawErr.cause } : undefined);
           }
         }
       }
