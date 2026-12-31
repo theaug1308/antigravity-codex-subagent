@@ -8,13 +8,13 @@
     "url": "https://github.com/theaug1308/antigravity-codex-subagent",
     "source": "github"
   },
-  "version": "0.3.2",
+  "version": "0.4.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "antigravity-codex-subagent",
-      "version": "0.3.2",
+      "version": "0.4.0",
       "runtimeHint": "npx",
       "runtimeArguments": [
         {
@@ -72,6 +72,13 @@
         {
           "name": "CODEX_LEDGER_FILE",
           "description": "Optional JSONL cost ledger file path (set to \"off\" to disable).",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CODEX_ROTATION_STATE_FILE",
+          "description": "Optional JSON file path storing daily 404 model-unavailability state for offline --doctor reporting (set to \"off\" for in-memory only).",
           "format": "filepath",
           "isRequired": false,
           "isSecret": false

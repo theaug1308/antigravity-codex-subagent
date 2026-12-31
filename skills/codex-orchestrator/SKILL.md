@@ -1,11 +1,11 @@
 ---
 name: codex-orchestrator
-description: Playbook for orchestrating third-party Codex subagents (`codex_exec`, `codex_review`, `codex_ledger`) from any Antigravity model using role-based effort, multi-turn threads, provider profiles, and cost tracking.
+description: Playbook for orchestrating third-party Codex subagents (`codex_exec`, `codex_review`, `codex_thread`, `codex_ledger`) from any Antigravity model using role-based effort, multi-turn threads, provider profiles, model rotation, TUI transport, and cost tracking.
 ---
 
 # Codex Subagent Orchestrator Playbook
 
-Coordinate work between your primary Antigravity model (Lead) and third-party models running through `codex app-server`:
+Coordinate work between your primary Antigravity model (Lead) and third-party models running through `codex app-server` or interactive Codex TUI (`transport: "tui"`):
 
 ## Role-to-Effort Map
 

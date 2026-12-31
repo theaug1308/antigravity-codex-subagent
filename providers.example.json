@@ -10,8 +10,12 @@
       "name": "Primary OpenAI-Compatible",
       "baseUrl": "https://api.example.com/v1",
       "wireApi": "responses",
+      "transport": "app-server",
       "reviewMode": "native",
       "model": "gpt-5-codex",
+      "fallbackModels": [
+        "gpt-5-codex-fallback"
+      ],
       "keyEnv": [
         "PRIMARY_API_KEY_1",
         "PRIMARY_API_KEY_2"

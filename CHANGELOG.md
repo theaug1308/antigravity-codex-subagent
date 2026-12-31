@@ -5,6 +5,16 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- Per-provider `fallbackModels` with daily 404 model rotation: automatically rotates to the next configured model on definite model-not-supported 404 errors without cooling healthy API keys, persists daily unavailability so `--doctor` shows known model availability offline without spending inference quota, retries the primary model first on the next local day, respects explicit `model` overrides, and blocks replay after `workspace-write` side effects.
+- Per-provider interactive TUI transport (`"transport": "tui"` alongside default `"app-server"`): spawns the real interactive Codex TUI inside a zero-dependency cross-platform PTY (POSIX `python3` `pty` with `script` fallback; Windows ConPTY with Kill-On-Job-Close Job Object), reads final replies and cumulative turn/thread token usage from Codex rollout files, supports `read-only` / `workspace-write`, role effort, 429 key rotation, 404 model rotation, timeout cleanup, oversized prompt delivery via PTY stdin, and real 403/404/429 error surfacing.
+- Hybrid `codex_review` support for `transport: "tui"` providers: omitting `mode` runs an agentic read-only TUI review labelled `[Review Mode: agentic-tui]`, explicit `mode: "diff"` sends a pre-collected diff safely, explicit `mode: "native"` returns an explicit unsupported error, non-Git directories fail fast for Git targets while allowing custom prompt targets, and assistant review replies redact secrets.
+- New `codex_thread` MCP tool for `app-server` threads supporting in-place context compaction (`action: "compact"` with before/after context token reporting), thread forking (`action: "fork"` for persisted `ephemeral: false` threads without altering the original), and mid-turn steering (`action: "steer"` via `turn/steer` without cancelling the running turn; explicit unsupported error on `tui` transport).
+- Actual model, `rotated_from`, and `transport` reporting in tool `[Usage]` output and the JSONL cost ledger, plus `CODEX_ROTATION_STATE_FILE` configuration.
+
 ## [0.3.2] - 2026-12-31
 
 ### Fixed

@@ -1,6 +1,6 @@
 # antigravity-codex-subagent
 
-Three tools. Zero dependencies. Rate-limit-aware Codex execution with transparent cache and cost tracking.
+Four tools. Zero dependencies. Rate-limit-aware Codex execution with model rotation, interactive TUI transport, thread controls, and transparent cache and cost tracking.
 
 [![CI](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/theaug1308/antigravity-codex-subagent/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/antigravity-codex-subagent.svg)](https://www.npmjs.com/package/antigravity-codex-subagent)
@@ -22,12 +22,14 @@ Multi-key rotation provides **rate-limit-aware failover for authorized key pools
 
 ```mermaid
 flowchart LR
-    Lead["Lead Model"] --> Bridge["MCP Bridge (3 tools)"]
-    Bridge --> Pool["Key Pool (cooldown / 429 rotation)"]
+    Lead["Lead Model"] --> Bridge["MCP Bridge (4 tools)"]
+    Bridge --> Pool["Key Pool + Daily Model Rotation"]
     Pool -->|when fallback is needed| Fallback["Fallback Provider"]
-    Pool -->|selected key| Server["codex app-server --stdio"]
+    Pool -->|transport=app-server| Server["codex app-server --stdio"]
+    Pool -->|transport=tui| Tui["codex interactive TUI (PTY)"]
     Fallback --> Server
     Server --> Ledger["JSONL Cost Ledger"]
+    Tui --> Ledger
 ```
 
 ## Quick Start
@@ -110,8 +112,10 @@ If you skip `providers.json`, the bridge uses your existing `~/.codex/config.tom
       "name": "Primary OpenAI-Compatible",
       "baseUrl": "https://api.example.com/v1",
       "wireApi": "responses",
+      "transport": "app-server",
       "reviewMode": "native",
       "model": "gpt-5-codex",
+      "fallbackModels": ["gpt-5-codex-fallback"],
       "keyEnv": ["PRIMARY_API_KEY_1", "PRIMARY_API_KEY_2"]
     },
     "deepseek": {
@@ -140,8 +144,32 @@ If you skip `providers.json`, the bridge uses your existing `~/.codex/config.tom
 Switching your active provider is a single-field change (`"defaultProvider"` or `CODEX_PROVIDER=deepseek`).
 
 - **429 rate-limit rotation:** If `PRIMARY_API_KEY_1` returns `429`, the router automatically rotates to `PRIMARY_API_KEY_2` and prints a visible `[Routing Notice]`.
+- **Daily 404 model rotation (`fallbackModels`):** Set an optional ordered `fallbackModels` array on a provider profile. On a definite `404` model-not-supported error, the router switches to the next model on the same healthy key (retried once per model), remembers the unavailable model for the rest of the local day, retries the primary model first the next day, and records the actual model and rotation in `[Routing Notice]`, `[Usage]`, and the cost ledger. Explicit `model` overrides on a call are respected without rotating, and `workspace-write` turns that already produced file or command side effects are never replayed.
+- **Interactive TUI transport (`transport: "tui"`):** Providers default to `"transport": "app-server"`. For endpoints that reject headless `app-server` / `exec` clients with `403` and only accept interactive Codex TUI sessions, set `"transport": "tui"` on that provider profile:
+
+```json
+{
+  "providers": {
+    "interactive-provider": {
+      "name": "Interactive Provider",
+      "baseUrl": "https://api.example.com/v1",
+      "wireApi": "responses",
+      "transport": "tui",
+      "model": "primary-model",
+      "fallbackModels": ["secondary-model"],
+      "keyEnv": ["PROVIDER_KEY_1", "PROVIDER_KEY_2"]
+    }
+  }
+}
+```
+
+  In `tui` mode, the bridge spawns the real interactive `codex` TUI inside a zero-dependency PTY (POSIX `python3` `pty` with `script` fallback; Windows built-in ConPTY via `powershell.exe` + Job Object), reads the final message and cumulative token usage from the Codex rollout file, supports `read-only` / `workspace-write`, per-role effort, 429 key rotation, 404 model rotation, and timeout cleanup, and surfaces real provider errors (`403`, `404`, `429`).
 - **503 / timeout fallback:** If the primary provider returns `503`, times out, or has all keys in cooldown, the router falls back down `fallbackOrder` and announces the exact provider and model switched to—never silently. Ambiguous timeouts or mid-turn failures after file/command side effects on `workspace-write` turns are **not** replayed automatically to avoid duplicate edits.
-- **Review mode (`reviewMode`):** `codex_review` defaults to `"native"` (official `review/start`). If a provider restricts or does not support `review/start`, set `"reviewMode": "diff"` in that provider profile, set `CODEX_REVIEW_MODE=diff`, or pass `mode: "diff"` to `codex_review` to send `git diff`/`git show` (including untracked file contents for uncommitted reviews) directly via `turn/start`.
+- **Review mode (`reviewMode`):** On `app-server` providers, `codex_review` defaults to `"native"` (official `review/start`); set `"reviewMode": "diff"`, `CODEX_REVIEW_MODE=diff`, or `mode: "diff"` to send pre-collected `git diff`/`git show` via `turn/start`. On `tui` providers, omitting `mode` runs an agentic read-only TUI review (labelled `[Review Mode: agentic-tui]`), `mode: "diff"` sends a pre-collected diff (delivered safely via PTY stdin when exceeding OS `argv` limits), and explicit `mode: "native"` returns an explicit unsupported error. Non-Git directories fail fast for Git targets (`custom` prompt targets with `uncommitted: false` still work without Git).
+- **Thread management (`codex_thread`):** Manage existing `app-server` threads without starting over:
+  - `action: "compact"` — compact context in place (`thread/compact/start`) and report before/after context token counts when available.
+  - `action: "fork"` — fork a persisted thread (started with `ephemeral: false`) into a new `thread_id` while leaving the original thread unchanged and usable.
+  - `action: "steer"` — send an additional instruction (`turn/steer`) into an active turn without cancelling it (requires an MCP host that supports concurrent tool calls; returns an explicit unsupported error on `tui` transport).
 
 ### Using with 9Router or CC Switch
 
@@ -177,6 +205,7 @@ Every completed winning turn appends a secret-free JSONL entry (timestamp, provi
 | `CODEX_DEFAULT_MODEL` | *(unset)* | Default model when `providers.json` is not configured (ignored when `providers.json` is active, where each provider profile requires its own `"model"`). |
 | `CODEX_TIMEOUT_MS` | `180000` | Default turn timeout in milliseconds (`5000`–`600000`). |
 | `CODEX_LEDGER_FILE` | `${PLUGIN_DATA}/cost-ledger.jsonl` or `~/.gemini/antigravity/codex-cost-ledger.jsonl` | Path to JSONL ledger, or `off`/`none`/`false` to disable. |
+| `CODEX_ROTATION_STATE_FILE` | `${PLUGIN_DATA}/model-rotation.json` or `~/.gemini/antigravity/codex-model-rotation.json` | Daily 404 model-availability state read offline by `--doctor`, or `off`/`none`/`false` for in-memory only. |
 | `CODEX_CACHE_WARN_THRESHOLD` | `0.55` | Cache-hit threshold (`0`–`1`) below which non-baseline turns emit `[Cache Warning]`. |
 | `PLUGIN_DATA` | *(unset)* | Plugin data directory used for implicit `providers.json` and `cost-ledger.jsonl` lookup. |
 
@@ -210,7 +239,7 @@ Non-UI MCP hosts continue to receive plain text or JSON.
 
 ### Offline diagnostics & CLI flags
 
-Run `npx -y antigravity-codex-subagent --doctor` (or `node src/server.mjs --doctor`) to check the configuration offline. It reports environment variables strictly as `set` or `missing`. `--version` and `--help` are also supported.
+Run `npx -y antigravity-codex-subagent --doctor` (or `node src/server.mjs --doctor`) to check the configuration offline. It reports environment variables strictly as `set` or `missing`, shows known daily model availability from persisted rotation state without spending inference quota on probes, and verifies PTY support when any provider uses `transport: "tui"`. `--version` and `--help` are also supported.
 
 ## Demo: Gemini Orchestrating a Subagent Bug Fix
 
