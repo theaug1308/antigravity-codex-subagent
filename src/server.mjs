@@ -26,7 +26,7 @@ import { checkPtySupport, runTuiTurn } from "./tui.mjs";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "antigravity-codex-subagent";
-const SERVER_VERSION = "0.3.2";
+const SERVER_VERSION = "0.4.0";
 const USAGE_APP_URI = "ui://codex-subagent/usage.html";
 const USAGE_APP_MIME = "text/html;profile=mcp-app";
 const USAGE_APP_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "usage-app.html");
