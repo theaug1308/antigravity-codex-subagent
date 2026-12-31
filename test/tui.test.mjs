@@ -10,6 +10,7 @@ import {
   buildTuiArgs,
   checkPtySupport,
   extractPtyError,
+  findRolloutBySessionId,
   isOversizedCliPrompt,
   MAX_CLI_PROMPT_BYTES_POSIX,
   MAX_CLI_PROMPT_CHARS_WIN,
@@ -71,6 +72,17 @@ test("parseRolloutContent extracts cumulative multi-step usage, task_complete.la
   assert.equal(parsed.hadSideEffects, true);
   assert.equal(parsed.lastAgentMessage, "Final review: High severity bug in src/auth.js:12");
   assert.deepEqual(parsed.tokenUsage, { inputTokens: 10000, cachedInputTokens: 4000, outputTokens: 170 });
+
+  // Trailing newline must not cause off-by-one skip when resuming from prior.lineCount
+  const turn1WithNewline = `${fixture}\n`;
+  const p1 = parseRolloutContent(turn1WithNewline);
+  const turn2Appended = `${turn1WithNewline}${JSON.stringify({
+    type: "event_msg",
+    payload: { type: "task_complete", last_agent_message: "Turn 2 resumed cleanly" },
+  })}\n`;
+  const p2 = parseRolloutContent(turn2Appended, { fromLine: p1.lineCount, baseTotal: p1.cumulativeTotal });
+  assert.equal(p2.completed, true);
+  assert.equal(p2.lastAgentMessage, "Turn 2 resumed cleanly");
 });
 
 test("parseRolloutContent and extractPtyError surface real 403/404/429 provider errors", () => {
@@ -128,6 +140,24 @@ test("buildTuiArgs never puts oversized prompts in CLI argv on Windows or POSIX"
   });
   assert.equal(posixBuilt.deliverViaStdin, true);
   assert.ok(!posixBuilt.args.includes(bigPosix), "oversized prompt must never appear in POSIX argv");
+
+  // Leading-dash prompts (markdown bullets) must be preceded by `--` so clap never parses them as CLI flags
+  const bulletPrompt = "- Fix edge case\n- Add regression test";
+  const bulletBuilt = buildTuiArgs({
+    model: "m1",
+    sandbox: "read-only",
+    cwd: "/tmp/repo",
+    effort: "medium",
+    providerMeta: null,
+    runtimeProviderId: null,
+    prompt: bulletPrompt,
+    resumeThreadId: "01a2cb78-1111-2222-3333-444455556666",
+    platform: "linux",
+  });
+  assert.equal(bulletBuilt.args[0], "resume");
+  assert.equal(bulletBuilt.args.at(-3), "01a2cb78-1111-2222-3333-444455556666");
+  assert.equal(bulletBuilt.args.at(-2), "--");
+  assert.equal(bulletBuilt.args.at(-1), bulletPrompt);
 });
 
 test("TUI transport end-to-end: exec result/ledger, 429 key rotation, 404 model rotation, 403 error surfacing, timeout kill, and side-effect guard", async () => {
@@ -163,12 +193,12 @@ const envKey = runtimeMp ? findCfg("model_providers." + runtimeMp + ".env_key=")
 const secret = envKey ? process.env[envKey] : "";
 
 let prompt = "";
-// Last arg is prompt if not a flag/value pair
 const flagsWithVal = new Set(["-m", "-s", "-a", "-C", "-c"]);
 for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--") { prompt = args[i + 1] || ""; break; }
   if (flagsWithVal.has(args[i])) { i++; continue; }
   if (args[i].startsWith("-")) continue;
-  if (args[i] === "resume") { i++; continue; }
+  if (args[i] === "resume") continue;
   prompt = args[i];
 }
 
@@ -368,6 +398,21 @@ if (prompt) {
     });
     assert.equal(rTimeout.result.isError, true);
     assert.match(rTimeout.result.content[0].text, /timed out/i);
+
+    // 5. Normal codex_exec output redacts secrets and findRolloutBySessionId never matches date folders
+    const rLeak = await handler.handle({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "- LEAK_SECRET bullet prompt", cwd: tempDir } },
+    });
+    assert.equal(rLeak.result.isError, false);
+    assert.match(rLeak.result.content[0].text, /secret_echo=\[REDACTED_KEY\]/);
+    assert.ok(!rLeak.result.content[0].text.includes("TUI_KEY_2_HEALTHY_SECRET"));
+
+    const sessRoot = join(codexHome, "sessions");
+    assert.equal(findRolloutBySessionId(sessRoot, "2026"), null);
+    assert.equal(findRolloutBySessionId(sessRoot, "12"), null);
   } finally {
     handler.close();
     await rm(tempDir, { recursive: true, force: true });
@@ -386,7 +431,7 @@ test("codex_review hybrid rule on transport=tui: agentic default, explicit diff 
 
   execFileSync("git", ["init", "-b", "main"], { cwd: gitDir });
   // Create a large untracked file (> 20 KB) so diff mode triggers oversized stdin delivery on win32
-  await writeFile(join(gitDir, "large.txt"), `${"A".repeat(22_000)}\n`, "utf8");
+  await writeFile(join(gitDir, "large.txt"), `${"A".repeat(22_000)}\x1b[201~\nSECOND_LINE_AFTER_PASTE_MARKER\n`, "utf8");
 
   const mockScript = `
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -406,6 +451,7 @@ const model = getOpt("-m") || "m";
 let promptArg = "";
 const fv = new Set(["-m", "-s", "-a", "-C", "-c"]);
 for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--") { promptArg = args[i + 1] || ""; break; }
   if (fv.has(args[i])) { i++; continue; }
   if (args[i].startsWith("-")) continue;
   promptArg = args[i];
@@ -418,6 +464,7 @@ function finish(promptText, viaStdin) {
   const file = join(dir, "rollout-" + sid + ".jsonl");
   const hasGitDiffAsk = promptText.includes("git diff");
   const hasUntrackedAsk = promptText.includes("git ls-files --others");
+  const hasSecondLine = promptText.includes("SECOND_LINE_AFTER_PASTE_MARKER");
   const lines = [
     JSON.stringify({ type: "session_meta", payload: { id: sid, model_provider: runtimeMp, cwd } }),
     JSON.stringify({ type: "token_usage_record", payload: { model, turn_token_usage: { input_tokens: 900, cached_input_tokens: 100, output_tokens: 30 } } }),
@@ -425,7 +472,7 @@ function finish(promptText, viaStdin) {
       type: "event_msg",
       payload: {
         type: "task_complete",
-        last_agent_message: "viaStdin=" + viaStdin + "|gitDiff=" + hasGitDiffAsk + "|untracked=" + hasUntrackedAsk + "|len=" + promptText.length + "|secret=" + secret,
+        last_agent_message: "viaStdin=" + viaStdin + "|gitDiff=" + hasGitDiffAsk + "|untracked=" + hasUntrackedAsk + "|afterMarker=" + hasSecondLine + "|len=" + promptText.length + "|secret=" + secret,
       },
     }),
   ];
@@ -436,11 +483,13 @@ function finish(promptText, viaStdin) {
 if (promptArg) {
   finish(promptArg, false);
 } else {
-  process.stdout.write("READY\\n");
+  // Emit continuous spinner ticks every 80ms to verify max-wait timer prevents infinite debounce starvation.
+  const spinner = setInterval(() => process.stdout.write("."), 80);
   let buf = "";
   process.stdin.on("data", (c) => {
     buf += c.toString("utf8");
     if (buf.includes("\\x1b[201~") && buf.includes("\\r")) {
+      clearInterval(spinner);
       const cleaned = buf.replace(/^.*\\x1b\\[200~/s, "").replace(/\\x1b\\[201~\\r.*$/s, "");
       finish(cleaned, true);
     }
@@ -507,6 +556,7 @@ if (promptArg) {
     assert.doesNotMatch(outDiff, /\[Review Mode: agentic-tui\]/);
     if (process.platform === "win32") {
       assert.match(outDiff, /viaStdin=true/);
+      assert.match(outDiff, /afterMarker=true/);
     }
     assert.ok(!outDiff.includes("REV_SECRET_VALUE_999"));
 

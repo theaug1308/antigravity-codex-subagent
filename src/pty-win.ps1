@@ -138,6 +138,9 @@ public static class AgyConPtyRunner {
   private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
   [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
   private static extern bool CloseHandle(IntPtr hObject);
 
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -179,6 +182,7 @@ public static class AgyConPtyRunner {
     IntPtr inRead = IntPtr.Zero, inWrite = IntPtr.Zero, outRead = IntPtr.Zero, outWrite = IntPtr.Zero;
     IntPtr hPC = IntPtr.Zero, attrList = IntPtr.Zero, hJob = IntPtr.Zero;
     var pi = new PROCESS_INFORMATION();
+    bool assignedToJob = false;
 
     try {
       if (!CreatePipe(out inRead, out inWrite, ref sa, 0) || !CreatePipe(out outRead, out outWrite, ref sa, 0)) {
@@ -220,7 +224,7 @@ public static class AgyConPtyRunner {
       if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, false, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, IntPtr.Zero, workDir, ref si, out pi)) {
         throw new InvalidOperationException("CreateProcessW failed (" + Marshal.GetLastWin32Error() + "): " + (argv.Length > 0 ? argv[0] : "cmd"));
       }
-      if (hJob != IntPtr.Zero) AssignProcessToJobObject(hJob, pi.hProcess);
+      if (hJob != IntPtr.Zero) assignedToJob = AssignProcessToJobObject(hJob, pi.hProcess);
       ResumeThread(pi.hThread);
 
       var inStream = new FileStream(new SafeFileHandle(inWrite, true), FileAccess.Write);
@@ -269,6 +273,9 @@ public static class AgyConPtyRunner {
       try { outStream.Dispose(); } catch {}
       return (int)exitCode;
     } finally {
+      if (pi.hProcess != IntPtr.Zero && !assignedToJob && WaitForSingleObject(pi.hProcess, 0) != 0) {
+        try { TerminateProcess(pi.hProcess, 1); } catch {}
+      }
       if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
       if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
       if (hPC != IntPtr.Zero) ClosePseudoConsole(hPC);

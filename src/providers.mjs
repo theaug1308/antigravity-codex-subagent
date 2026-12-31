@@ -1,6 +1,6 @@
 // Provider profiles, env-only key loading, 429 key rotation, daily 404 model rotation, and safe fallback routing.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,20 +104,31 @@ export function classifyError(errOrMessage = "") {
   const directStatus = Number(errObj?.statusCode ?? errObj?.status ?? errObj?.httpStatusCode);
   const infoStatus = extractInfoHttpStatus(errObj?.codexErrorInfo);
   const status = Number.isFinite(directStatus) && directStatus > 0 ? directStatus : infoStatus;
+  const code = typeof errObj?.code === "string" ? errObj.code : "";
+  const message = typeof errOrMessage === "string" ? errOrMessage : errObj?.message || String(errOrMessage);
 
   if (status === 429) return "rate_limit";
   if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
 
+  const hasNon404Http =
+    (Number.isFinite(status) && status > 0 && status !== 404) ||
+    /\b(?:status|http|code|error)[:\s]+(?:40[01235-9]|4[12]\d|50\d)\b|\b(?:400\s+bad request|401\s+unauthorized|403\s+forbidden)\b/i.test(
+      message,
+    );
+  const hasExplicitModelCode =
+    /^(?:model_not_found|model_not_supported|unsupported_model)$/i.test(code) ||
+    /\bmodel_not_(?:found|supported)\b/i.test(message);
+  if (!hasNon404Http && status == null && hasExplicitModelCode) {
+    return "model_unavailable";
+  }
+
   const codexKind = classifyCodexErrorInfo(errObj?.codexErrorInfo);
   if (codexKind) return codexKind;
 
-  const code = typeof errObj?.code === "string" ? errObj.code : "";
   const upperCode = code.toUpperCase();
   if (["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"].includes(upperCode)) {
     return "provider_down";
   }
-
-  const message = typeof errOrMessage === "string" ? errOrMessage : errObj?.message || String(errOrMessage);
   if (
     /\b(?:status|http|code|error)[:\s]+429\b|\b429\s+too many requests\b|\brate[ _-]?limit(?:ed| exceeded)?\b|\btoo many requests\b|\bquota exceeded\b|\binsufficient[_ ]quota\b|\busage limit exceeded\b/i.test(
       message,
@@ -133,13 +144,7 @@ export function classifyError(errOrMessage = "") {
     return "provider_down";
   }
 
-  const hasNon404Http =
-    (Number.isFinite(status) && status > 0 && status !== 404) ||
-    /\b(?:status|http|code|error)[:\s]+(?:40[01235-9]|4[12]\d|50\d)\b|\b(?:400\s+bad request|401\s+unauthorized|403\s+forbidden)\b/i.test(
-      message,
-    );
   if (!hasNon404Http) {
-    const hasExplicitModelCode = /^(?:model_not_found|model_not_supported|unsupported_model)$/i.test(code);
     const has404 =
       status === 404 ||
       /\b(?:status|http|code|error)[:\s]+404\b|\b404\s+not\s+found\b|\bhttp\/[\d.]+\s+404\b/i.test(message);
@@ -426,6 +431,8 @@ export class ProviderRouter {
   // ponytail: synchronous atomic rename for tiny (<2KB) daily state JSON; no background flush queue needed.
   #saveRotationState(today) {
     if (!this.rotationStatePath) return;
+    this.saveSeq = (this.saveSeq || 0) + 1;
+    const tmpPath = `${this.rotationStatePath}.${process.pid}.${this.saveSeq}.tmp`;
     try {
       const payload = {};
       for (const [providerId, map] of this.unavailableModels) {
@@ -436,11 +443,13 @@ export class ProviderRouter {
         if (Object.keys(active).length) payload[providerId] = active;
       }
       mkdirSync(dirname(this.rotationStatePath), { recursive: true });
-      const tmpPath = `${this.rotationStatePath}.${process.pid}.tmp`;
       writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
       renameSync(tmpPath, this.rotationStatePath);
     } catch {
-      // Best-effort persistence: never fail an inference turn if state dir is read-only.
+      // Best-effort persistence: clean up temp file and never fail an inference turn if state dir is read-only.
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {}
     }
   }
 
@@ -733,7 +742,8 @@ export class ProviderRouter {
         while (modelCursor < candidateModels.length) {
           const epochAtStart = this.keyEpoch.get(provider.id);
           const cooldownGenAtStart = slot.cooldownGen;
-          const rotated = attemptCount > 0 || switchedFromPrior || Boolean(rotatedFromModel);
+          // `rotated` tracks in-call retry/provider-switch only so reused threads stay alive when a daily fallback model is steady.
+          const rotated = attemptCount > 0 || switchedFromPrior;
           attemptCount++;
 
           const effectiveModel = candidateModels[modelCursor];
@@ -772,7 +782,7 @@ export class ProviderRouter {
               this.activeKeyIdx.set(provider.id, slotIdx);
               this.keyEpoch.set(provider.id, epochAtStart + 1);
             }
-            return { ...result, notices, providerMeta };
+            return { ...result, notices, providerMeta, attemptRotated: rotated };
           } catch (rawErr) {
             const safeMsg = this.redact(rawErr?.message || String(rawErr));
             const kind = classifyError({

@@ -1180,6 +1180,90 @@ rl.on("line", (line) => {
     await rm(tempDir, { recursive: true, force: true });
   }
 
+  // 8. Multi-turn thread_id reuse stays intact across follow-ups when running on a daily fallback model
+  const fbDir = await mkdtemp(join(tmpdir(), "codex-fb-reuse-"));
+  const fbMock = join(fbDir, "mock-fb-reuse.mjs");
+  const fbRot = join(fbDir, "rot.json");
+  await writeFile(
+    fbMock,
+    `import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+const turnsByThread = new Map();
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ id: msg.id, result: { userAgent: "mock/4.0" } });
+  else if (msg.method === "thread/start") {
+    const id = "thr_fb_" + (++seq);
+    turnsByThread.set(id, { model: msg.params.model, count: 0 });
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "turn/start") {
+    const { threadId } = msg.params;
+    const entry = turnsByThread.get(threadId);
+    const model = msg.params.model || entry.model;
+    if (model === "m-primary") {
+      const turnId = "t_" + (++seq);
+      send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: "404 Not Found: model m-primary is not supported" } } } });
+      return;
+    }
+    entry.count += 1;
+    const turnId = "t_" + (++seq);
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", text: "model=" + model + "|turn=" + entry.count } } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  }
+});`,
+    "utf8",
+  );
+  const fbHandler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: fbMock,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_ROTATION_STATE_FILE: fbRot,
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p",
+      providers: {
+        p: {
+          name: "DailyRotProv",
+          baseUrl: "https://p.example.com/v1",
+          wireApi: "responses",
+          model: "m-primary",
+          fallbackModels: ["m-fallback"],
+          keyEnv: "FB_K",
+        },
+      },
+    }),
+    FB_K: "fb_secret_key_777",
+  });
+  try {
+    const first = await fbHandler.handle({
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "turn1", cwd: fbDir } },
+    });
+    assert.equal(first.result.isError, false);
+    const fbThreadId = first.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    assert.match(first.result.content[0].text, /model=m-fallback\|turn=1/);
+
+    const second = await fbHandler.handle({
+      jsonrpc: "2.0",
+      id: 31,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "turn2", thread_id: fbThreadId, cwd: fbDir } },
+    });
+    assert.equal(second.result.isError, false);
+    const secondThreadId = second.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    assert.equal(secondThreadId, fbThreadId, "reused thread_id must not reset when daily fallback model is steady");
+    assert.match(second.result.content[0].text, /model=m-fallback\|turn=2/);
+  } finally {
+    fbHandler.close();
+    await rm(fbDir, { recursive: true, force: true });
+  }
+
   // 7. transport="tui" returns explicit unsupported errors for steer, compact, and fork (never faking them)
   const tuiHandler = createMcpHandler({
     ...process.env,

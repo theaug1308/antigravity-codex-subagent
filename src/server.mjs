@@ -1158,7 +1158,8 @@ export class CodexAppServer {
     const allowAmbiguousFallback =
       cfg.sandbox === "read-only" && (!pinnedMeta || pinnedMeta.sandbox === "read-only");
 
-    const { threadId, text, tokenUsage, compacted, notices, resetNotice, providerMeta } = await this.router.execute(
+    const { threadId, text, tokenUsage, compacted, notices, resetNotice, providerMeta, attemptRotated } =
+      await this.router.execute(
       preferredProvider,
       effectiveModel,
       async ({ threadOverride, providerMeta: meta, rotated }) => {
@@ -1201,6 +1202,7 @@ export class CodexAppServer {
           this.#rememberThread(activeThreadId, {
             providerId: meta.id,
             slotIdx: meta.slotIdx,
+            model: meta.model,
             cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta?.cwd || cfg.cwd,
             sandbox: cfg.sandbox,
             ephemeral: false,
@@ -1235,6 +1237,7 @@ export class CodexAppServer {
             this.#rememberThread(activeThreadId, {
               providerId: meta.id,
               slotIdx: meta.slotIdx,
+              model: meta.model,
               cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta.cwd,
               sandbox: cfg.sandbox,
               ephemeral: pinnedMeta.ephemeral,
@@ -1262,6 +1265,7 @@ export class CodexAppServer {
           this.#rememberThread(activeThreadId, {
             providerId: meta.id,
             slotIdx: meta.slotIdx,
+            model: meta.model,
             cwd: cfg.cwd,
             sandbox: cfg.sandbox,
             ephemeral: cfg.ephemeral,
@@ -1315,13 +1319,14 @@ export class CodexAppServer {
       tokenUsage,
       threadId,
       compacted,
-      resetOrRotated: Boolean(resetNotice || notices.length),
+      resetOrRotated: Boolean(resetNotice || attemptRotated),
     });
+    const safeText = this.router.redact(text);
     const headerLines = [...notices, ...(resetNotice ? [resetNotice] : [])];
     const parts = [];
     if (headerLines.length) parts.push(headerLines.join("\n"));
     parts.push(`[thread_id: ${threadId}]`);
-    parts.push(text);
+    parts.push(safeText);
     if (usageLines.length) parts.push(usageLines.join("\n"));
     return parts.join("\n\n");
   }
@@ -1518,7 +1523,8 @@ export class CodexAppServer {
         const provider = this.router.providers.get(meta.providerId);
         const slotIdx = meta.slotIdx < provider.slots.length ? meta.slotIdx : this.router.getActiveSlotIdx(meta.providerId);
         if (provider.slots.length) {
-          Object.assign(forkParams, this.router.buildThreadOverride(provider, slotIdx, cfg.model || this.router.getActiveModel(meta.providerId)));
+          const inheritedModel = cfg.model || meta.model || this.router.getActiveModel(meta.providerId);
+          Object.assign(forkParams, this.router.buildThreadOverride(provider, slotIdx, inheritedModel));
         }
       } else if (cfg.model) {
         forkParams.model = cfg.model;
@@ -1541,6 +1547,7 @@ export class CodexAppServer {
       this.#rememberThread(newThreadId, {
         providerId: meta?.providerId ?? (this.router.enabled ? this.router.defaultProvider : "codex-default"),
         slotIdx: meta?.slotIdx ?? 0,
+        model: cfg.model || meta?.model || null,
         cwd: cfg.cwd || meta?.cwd || process.cwd(),
         sandbox: cfg.sandbox || meta?.sandbox || "read-only",
         ephemeral: cfg.ephemeral ?? meta?.ephemeral ?? false,
