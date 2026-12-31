@@ -8,13 +8,13 @@
     "url": "https://github.com/theaug1308/antigravity-codex-subagent",
     "source": "github"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "antigravity-codex-subagent",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "runtimeHint": "npx",
       "runtimeArguments": [
         {

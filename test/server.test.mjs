@@ -117,7 +117,7 @@ rl.on("line", (line) => {
 
   try {
     const init = await rpc(1, "initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "0.3.1");
+    assert.equal(init.result.serverInfo.version, "0.3.2");
     assert.deepEqual(init.result.capabilities.resources, {});
 
     const list = await rpc(2, "tools/list");

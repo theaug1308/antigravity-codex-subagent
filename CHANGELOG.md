@@ -5,6 +5,25 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-31
+
+### Fixed
+
+- Enforce `sandboxPolicy` (`readOnly` / `workspaceWrite`) and explicit `cwd` overrides on `turn/start` when reusing an existing `thread_id`, and keep `allowAmbiguousFallback` disabled whenever the reused thread had write access (closes #1).
+- Resolve and launch Windows `.cmd`/`.bat` shims cleanly (including paths with spaces) when Codex CLI is installed via `npm install -g @openai/codex`, reject `.cmd` paths containing unsafe `cmd.exe` metacharacters (`%`, `&`, `^`, quotes, etc.) without executing a shell, and report `ENOENT` for missing `.cmd` paths (closes #2).
+- Stop `CODEX_DEFAULT_MODEL` from overriding per-provider `model` entries when `providers.json` is configured (closes #3).
+- Additional reliability, protocol, and security hardening:
+  - Abort automatic key rotation and fallback replay on `workspace-write` turns that fail after starting file or command side effects.
+  - Respawn `codex app-server` inside retry/fallback attempts after a mid-turn child crash instead of failing with `stdin is not writable`, and retain a redacted `stderr` tail for crash diagnostics.
+  - Extract `httpStatusCode` and error codes from all `codexErrorInfo` variants (`responseTooManyFailedAttempts`, `responseStreamConnectionFailed`, `httpConnectionFailed`, `rateLimitExceeded`, `usageLimitExceeded`, `internalServerError`, `serverOverloaded`), handle `item/permissions/requestApproval` with `{ permissions: {} }`, recognize `contextCompaction` items, sum multi-step turn token totals, and ignore stale notifications from timed-out turns.
+  - Add bounded RPC timeouts (`initialize`, `thread/start`, `turn/interrupt`) with orphaned child cleanup, wait for in-flight stdio requests before closing on stdin EOF, exit with code `2` on unknown CLI flags, avoid creating directories during `--doctor`, and read `cost-ledger.jsonl` once per `codex_ledger` call.
+  - Never echo raw invalid `keyEnv` values in startup or `--doctor` errors, reject embedded credentials in `baseUrl`, remove source `keyEnv` variables from child process environments after synthetic key binding, redact secrets even when `providers.json` is disabled, and scrub configured endpoint URLs from error strings.
+  - Include untracked file contents and staged files in unborn Git repositories during `codex_review` `diff` mode with streaming byte-capped truncation, announce the actual ready fallback provider when skipping cooling providers, pin recovered key slots for reused threads, and add inline CSP + refresh timeout handling to `src/usage-app.html`.
+
+### Changed
+
+- Document all supported environment variables in `README.md` and `server.json`.
+
 ## [0.3.1] - 2026-12-30
 
 ### Added
