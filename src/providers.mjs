@@ -1,11 +1,13 @@
-// Provider profiles, env-only key loading, 429 key rotation, and safe fallback routing.
+// Provider profiles, env-only key loading, 429 key rotation, daily 404 model rotation, and safe fallback routing.
 
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const WIRE_APIS = new Set(["responses", "chat"]);
 const REVIEW_MODES = new Set(["native", "diff"]);
+const TRANSPORTS = new Set(["app-server", "tui"]);
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_ENV_NAME_RE = /(?:^|_)(?:API_KEY|SECRET|TOKEN)$/i;
 const SENSITIVE_QUERY_KEYS = new Set(["api_key", "apikey", "key", "token", "secret", "access_token", "auth"]);
@@ -23,49 +25,95 @@ const PROVIDER_DOWN_CODEX_ERRORS = new Set([
   "flexUnavailable",
   "policyCapacityUnavailable",
 ]);
+const MODEL_UNAVAILABLE_CODEX_ERRORS = new Set([
+  "modelNotFound",
+  "modelNotSupported",
+  "unsupportedModel",
+]);
 const TRANSPORT_CODEX_ERROR_KEYS = [
   "responseTooManyFailedAttempts",
   "responseStreamDisconnected",
   "responseStreamConnectionFailed",
   "httpConnectionFailed",
+  "http_connection_failed",
+  "response_too_many_failed_attempts",
+  "response_stream_disconnected",
+  "response_stream_connection_failed",
 ];
+const MODEL_UNAVAILABLE_TEXT_RE =
+  /\bmodel_(?:not_(?:found|supported|available)|unavailable)\b|\b(?:unknown|unsupported|invalid|unavailable)[_\s-]+model\b|\bmodel\b[^\n]{0,100}?\b(?:does not exist|not found|not supported|is not supported|not available|is unavailable|unavailable)\b|\bno available (?:channel|upstream|provider|endpoint|instance)s?\b[^\n]{0,80}?\bmodel\b|不支持[^\n]{0,30}?模型|模型[^\n]{0,30}?(?:不存在|不可用|不支持|未找到)|无可用渠道/i;
+
+export function localDateKey(ms = Date.now()) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+export function resolveRotationStatePath(env = process.env) {
+  const configured = typeof env.CODEX_ROTATION_STATE_FILE === "string" ? env.CODEX_ROTATION_STATE_FILE.trim() : "";
+  if (configured === "off" || configured === "none" || configured === "false") return null;
+  if (configured) return resolve(configured);
+  const ledgerRaw = typeof env.CODEX_LEDGER_FILE === "string" ? env.CODEX_LEDGER_FILE.trim() : "";
+  if (ledgerRaw === "off" || ledgerRaw === "none" || ledgerRaw === "false") return null;
+  if (ledgerRaw) return join(dirname(resolve(ledgerRaw)), "model-rotation.json");
+  if (env.PLUGIN_DATA) return join(resolve(env.PLUGIN_DATA), "model-rotation.json");
+  return join(homedir(), ".gemini", "antigravity", "codex-model-rotation.json");
+}
+
+function extractInfoHttpStatus(info) {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return null;
+  for (const key of TRANSPORT_CODEX_ERROR_KEYS) {
+    const nested = info[key];
+    if (!nested || typeof nested !== "object") continue;
+    const raw = nested.httpStatusCode ?? nested.http_status_code;
+    if (raw !== null && raw !== undefined && Number.isFinite(Number(raw))) return Number(raw);
+  }
+  for (const value of Object.values(info)) {
+    if (!value || typeof value !== "object") continue;
+    const raw = value.httpStatusCode ?? value.http_status_code;
+    if (raw !== null && raw !== undefined && Number.isFinite(Number(raw))) return Number(raw);
+  }
+  return null;
+}
 
 function classifyCodexErrorInfo(info) {
   if (!info) return null;
   if (typeof info === "string") {
     if (RATE_LIMIT_CODEX_ERRORS.has(info)) return "rate_limit";
     if (PROVIDER_DOWN_CODEX_ERRORS.has(info)) return "provider_down";
+    if (MODEL_UNAVAILABLE_CODEX_ERRORS.has(info)) return "model_unavailable";
     return null;
   }
   if (typeof info !== "object" || Array.isArray(info)) return null;
   for (const key of TRANSPORT_CODEX_ERROR_KEYS) {
     const nested = info[key];
     if (!nested || typeof nested !== "object") continue;
-    const status = Number(nested.httpStatusCode);
+    const rawStatus = nested.httpStatusCode ?? nested.http_status_code;
+    const status = Number(rawStatus);
     if (status === 429) return "rate_limit";
     if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
-    if (nested.httpStatusCode == null) return "provider_down";
+    if (rawStatus == null) return "provider_down";
   }
-  for (const value of Object.values(info)) {
-    if (!value || typeof value !== "object") continue;
-    const status = Number(value.httpStatusCode);
-    if (status === 429) return "rate_limit";
-    if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
-  }
+  const status = extractInfoHttpStatus(info);
+  if (status === 429) return "rate_limit";
+  if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
   return null;
 }
 
 export function classifyError(errOrMessage = "") {
   const errObj = errOrMessage && typeof errOrMessage === "object" ? errOrMessage : null;
-  const status = Number(errObj?.statusCode ?? errObj?.status ?? errObj?.httpStatusCode);
+  const directStatus = Number(errObj?.statusCode ?? errObj?.status ?? errObj?.httpStatusCode);
+  const infoStatus = extractInfoHttpStatus(errObj?.codexErrorInfo);
+  const status = Number.isFinite(directStatus) && directStatus > 0 ? directStatus : infoStatus;
+
   if (status === 429) return "rate_limit";
   if (status === 500 || status === 502 || status === 503 || status === 504) return "provider_down";
 
   const codexKind = classifyCodexErrorInfo(errObj?.codexErrorInfo);
   if (codexKind) return codexKind;
 
-  const code = typeof errObj?.code === "string" ? errObj.code.toUpperCase() : "";
-  if (["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"].includes(code)) {
+  const code = typeof errObj?.code === "string" ? errObj.code : "";
+  const upperCode = code.toUpperCase();
+  if (["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"].includes(upperCode)) {
     return "provider_down";
   }
 
@@ -84,6 +132,22 @@ export function classifyError(errOrMessage = "") {
   ) {
     return "provider_down";
   }
+
+  const hasNon404Http =
+    (Number.isFinite(status) && status > 0 && status !== 404) ||
+    /\b(?:status|http|code|error)[:\s]+(?:40[01235-9]|4[12]\d|50\d)\b|\b(?:400\s+bad request|401\s+unauthorized|403\s+forbidden)\b/i.test(
+      message,
+    );
+  if (!hasNon404Http) {
+    const hasExplicitModelCode = /^(?:model_not_found|model_not_supported|unsupported_model)$/i.test(code);
+    const has404 =
+      status === 404 ||
+      /\b(?:status|http|code|error)[:\s]+404\b|\b404\s+not\s+found\b|\bhttp\/[\d.]+\s+404\b/i.test(message);
+    if ((has404 && MODEL_UNAVAILABLE_TEXT_RE.test(message)) || (hasExplicitModelCode && (has404 || status == null))) {
+      return "model_unavailable";
+    }
+  }
+
   return "fatal";
 }
 
@@ -148,12 +212,31 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
   if (!WIRE_APIS.has(wireApi)) {
     throw new Error(`Provider "${id}" has invalid wireApi "${wireApi}". Allowed: responses, chat.`);
   }
+  const transport = raw.transport ?? "app-server";
+  if (!TRANSPORTS.has(transport)) {
+    throw new Error(`Provider "${id}" has invalid transport "${transport}". Allowed: app-server, tui.`);
+  }
   const reviewMode = raw.reviewMode ?? null;
   if (reviewMode !== null && !REVIEW_MODES.has(reviewMode)) {
     throw new Error(`Provider "${id}" has invalid reviewMode "${reviewMode}". Allowed: native, diff.`);
   }
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!model) throw new Error(`Provider "${id}" requires a non-empty "model".`);
+
+  const fallbackModels = [];
+  if (raw.fallbackModels !== undefined) {
+    if (!Array.isArray(raw.fallbackModels) || raw.fallbackModels.some((m) => typeof m !== "string" || !m.trim())) {
+      throw new Error(`Provider "${id}" has invalid "fallbackModels" (must be an array of non-empty model strings).`);
+    }
+    const seen = new Set([model]);
+    for (const entry of raw.fallbackModels) {
+      const trimmed = entry.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        fallbackModels.push(trimmed);
+      }
+    }
+  }
 
   const envNames = Array.isArray(raw.keyEnv) ? raw.keyEnv : [raw.keyEnv];
   if (!envNames.length || envNames.some((n) => typeof n !== "string" || !n.trim())) {
@@ -197,8 +280,10 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
     baseUrl,
     baseOrigin: parsedUrl.origin,
     wireApi,
+    transport,
     reviewMode,
     model,
+    fallbackModels,
     envNames,
     slots,
     pricing: parsePricing(id, raw.pricing),
@@ -223,12 +308,19 @@ export class ProviderRouter {
     this.cooldownBaseMs = options.cooldownBaseMs ?? 30_000;
     this.cooldownMaxMs = options.cooldownMaxMs ?? 120_000;
     this.jitterRatio = options.jitterRatio ?? 0.1;
+    this.rotationStatePath =
+      options.rotationStatePath !== undefined
+        ? options.rotationStatePath
+        : options.persistRotation || env.CODEX_ROTATION_STATE_FILE || env.CODEX_LEDGER_FILE || env.PLUGIN_DATA
+          ? resolveRotationStatePath(env)
+          : null;
     this.childEnv = { ...env };
     this.secrets = new Set();
     this.endpoints = [];
     this.providers = new Map();
     this.activeKeyIdx = new Map();
     this.keyEpoch = new Map();
+    this.unavailableModels = new Map();
     this.enabled = Boolean(rawConfig);
 
     collectEnvSecrets(env, this.secrets);
@@ -273,22 +365,24 @@ export class ProviderRouter {
       }
     }
     this.fallbackOrder = rawOrder;
+    this.#loadRotationState();
   }
 
-  static fromEnvironment(env = process.env) {
+  static fromEnvironment(env = process.env, options = {}) {
+    const opts = { persistRotation: true, ...options };
     if (env.CODEX_PROVIDERS_JSON) {
-      return new ProviderRouter(JSON.parse(env.CODEX_PROVIDERS_JSON), env);
+      return new ProviderRouter(JSON.parse(env.CODEX_PROVIDERS_JSON), env, opts);
     }
     if (env.CODEX_PROVIDERS_FILE && env.CODEX_PROVIDERS_FILE.trim()) {
       const rawFile = env.CODEX_PROVIDERS_FILE.trim();
       if (rawFile === "off" || rawFile === "none" || rawFile === "false") {
-        return new ProviderRouter(null, env);
+        return new ProviderRouter(null, env, opts);
       }
       const explicitFile = resolve(rawFile);
       if (!existsSync(explicitFile)) {
         throw new Error(`CODEX_PROVIDERS_FILE does not exist: ${explicitFile}`);
       }
-      return new ProviderRouter(JSON.parse(readFileSync(explicitFile, "utf8")), env);
+      return new ProviderRouter(JSON.parse(readFileSync(explicitFile, "utf8")), env, opts);
     }
     const implicitCandidates = [
       env.PLUGIN_DATA ? resolve(env.PLUGIN_DATA, "providers.json") : null,
@@ -297,10 +391,113 @@ export class ProviderRouter {
 
     for (const file of implicitCandidates) {
       if (existsSync(file)) {
-        return new ProviderRouter(JSON.parse(readFileSync(file, "utf8")), env);
+        return new ProviderRouter(JSON.parse(readFileSync(file, "utf8")), env, opts);
       }
     }
-    return new ProviderRouter(null, env);
+    return new ProviderRouter(null, env, opts);
+  }
+
+  #loadRotationState() {
+    if (!this.rotationStatePath || !existsSync(this.rotationStatePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.rotationStatePath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const today = localDateKey(this.now());
+      for (const [providerId, modelsObj] of Object.entries(parsed)) {
+        if (!this.providers.has(providerId) || !modelsObj || typeof modelsObj !== "object" || Array.isArray(modelsObj)) {
+          continue;
+        }
+        const map = new Map();
+        for (const [modelName, entry] of Object.entries(modelsObj)) {
+          if (entry && typeof entry === "object" && entry.date === today) {
+            map.set(modelName, {
+              date: today,
+              reason: typeof entry.reason === "string" ? this.redact(entry.reason).slice(0, 240) : "404 model unavailable",
+            });
+          }
+        }
+        if (map.size) this.unavailableModels.set(providerId, map);
+      }
+    } catch {
+      // Ignore corrupt or unreadable rotation state file; start fresh in memory.
+    }
+  }
+
+  // ponytail: synchronous atomic rename for tiny (<2KB) daily state JSON; no background flush queue needed.
+  #saveRotationState(today) {
+    if (!this.rotationStatePath) return;
+    try {
+      const payload = {};
+      for (const [providerId, map] of this.unavailableModels) {
+        const active = {};
+        for (const [modelName, entry] of map) {
+          if (entry.date === today) active[modelName] = entry;
+        }
+        if (Object.keys(active).length) payload[providerId] = active;
+      }
+      mkdirSync(dirname(this.rotationStatePath), { recursive: true });
+      const tmpPath = `${this.rotationStatePath}.${process.pid}.tmp`;
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      renameSync(tmpPath, this.rotationStatePath);
+    } catch {
+      // Best-effort persistence: never fail an inference turn if state dir is read-only.
+    }
+  }
+
+  #isModelUnavailableToday(providerId, modelName, today = localDateKey(this.now())) {
+    const map = this.unavailableModels.get(providerId);
+    if (!map) return false;
+    const entry = map.get(modelName);
+    if (!entry) return false;
+    if (entry.date !== today) {
+      map.delete(modelName);
+      if (!map.size) this.unavailableModels.delete(providerId);
+      return false;
+    }
+    return true;
+  }
+
+  #markModelUnavailableToday(providerId, modelName, reason, today = localDateKey(this.now())) {
+    let map = this.unavailableModels.get(providerId);
+    if (!map) {
+      map = new Map();
+      this.unavailableModels.set(providerId, map);
+    }
+    map.set(modelName, {
+      date: today,
+      reason: this.redact(reason || "404 model unavailable").slice(0, 240),
+    });
+    this.#saveRotationState(today);
+  }
+
+  getModelAvailability(providerId) {
+    const provider = this.providers.get(providerId);
+    if (!provider) return null;
+    const today = localDateKey(this.now());
+    const allModels = [provider.model, ...provider.fallbackModels];
+    const map = this.unavailableModels.get(providerId);
+    const models = allModels.map((m) => {
+      const unavailable = this.#isModelUnavailableToday(providerId, m, today);
+      const entry = unavailable ? map?.get(m) : null;
+      return {
+        model: m,
+        available: !unavailable,
+        ...(entry ? { unavailableDate: entry.date, reason: entry.reason } : {}),
+      };
+    });
+    const activeModel = models.find((m) => m.available)?.model ?? null;
+    return {
+      date: today,
+      primary: provider.model,
+      fallbackModels: [...provider.fallbackModels],
+      activeModel,
+      models,
+    };
+  }
+
+  getActiveModel(providerId) {
+    const avail = this.getModelAvailability(providerId);
+    return avail?.activeModel ?? this.providers.get(providerId)?.model ?? "default";
   }
 
   redact(text = "") {
@@ -330,14 +527,30 @@ export class ProviderRouter {
 
   getPoolHealth() {
     const now = this.now();
-    return Array.from(this.providers.values(), ({ id, name, model, wireApi, reviewMode, slots }) => ({
-      id, name, model, wireApi, reviewMode, activeSlotIdx: this.getActiveSlotIdx(id),
-      slots: slots.map(({ label, failures, cooldownUntil, lastErrorKind, lastStatus }) => ({
-        label, failures, lastErrorKind,
-        status: lastStatus === "cooldown" && cooldownUntil <= now ? "recovering" : lastStatus,
-        cooldownRemainingMs: Math.max(0, cooldownUntil - now),
-      })),
-    }));
+    return Array.from(this.providers.values(), ({ id, name, model, fallbackModels, wireApi, transport, reviewMode, slots }) => {
+      const availability = this.getModelAvailability(id);
+      return {
+        id,
+        name,
+        model,
+        fallbackModels: [...fallbackModels],
+        activeModel: availability?.activeModel ?? null,
+        unavailableModelsToday: availability
+          ? availability.models.filter((m) => !m.available).map((m) => m.model)
+          : [],
+        wireApi,
+        transport,
+        reviewMode,
+        activeSlotIdx: this.getActiveSlotIdx(id),
+        slots: slots.map(({ label, failures, cooldownUntil, lastErrorKind, lastStatus }) => ({
+          label,
+          failures,
+          lastErrorKind,
+          status: lastStatus === "cooldown" && cooldownUntil <= now ? "recovering" : lastStatus,
+          cooldownRemainingMs: Math.max(0, cooldownUntil - now),
+        })),
+      };
+    });
   }
 
   getActiveSlotIdx(providerId) {
@@ -347,25 +560,35 @@ export class ProviderRouter {
     return this.activeKeyIdx.get(provider.id) % provider.slots.length;
   }
 
-  resolveReviewMode(preferredProviderId, explicitMode, env = process.env) {
+  getTransport(providerId) {
+    if (!this.enabled) return "app-server";
+    const provider = this.providers.get(providerId || this.defaultProvider);
+    return provider?.transport ?? "app-server";
+  }
+
+  resolveReviewModeInfo(preferredProviderId, explicitMode, env = process.env) {
     if (explicitMode != null && explicitMode !== "") {
       if (!REVIEW_MODES.has(explicitMode)) {
         throw new Error(`Invalid review mode "${explicitMode}". Allowed: native, diff.`);
       }
-      return explicitMode;
+      return { mode: explicitMode, explicit: true, source: "argument" };
     }
     const envMode = typeof env.CODEX_REVIEW_MODE === "string" ? env.CODEX_REVIEW_MODE.trim() : "";
     if (envMode) {
       if (!REVIEW_MODES.has(envMode)) {
         throw new Error(`Invalid CODEX_REVIEW_MODE "${envMode}". Allowed: native, diff.`);
       }
-      return envMode;
+      return { mode: envMode, explicit: true, source: "env" };
     }
     if (this.enabled) {
       const target = this.providers.get(preferredProviderId || this.defaultProvider);
-      if (target?.reviewMode) return target.reviewMode;
+      if (target?.reviewMode) return { mode: target.reviewMode, explicit: true, source: "provider" };
     }
-    return "native";
+    return { mode: "native", explicit: false, source: "default" };
+  }
+
+  resolveReviewMode(preferredProviderId, explicitMode, env = process.env) {
+    return this.resolveReviewModeInfo(preferredProviderId, explicitMode, env).mode;
   }
 
   buildCandidateSequence(preferredId) {
@@ -409,6 +632,8 @@ export class ProviderRouter {
         id: "codex-default",
         name: "codex-default",
         model: modelOverride || "default",
+        rotatedFromModel: null,
+        transport: "app-server",
         slotIdx: 0,
         keyLabel: "codex-config",
       };
@@ -429,11 +654,22 @@ export class ProviderRouter {
 
     const findNextReadyProvider = (afterIdx) => {
       const now = this.now();
-      return candidates.slice(afterIdx + 1).find((c) => c.slots.some((s) => s.cooldownUntil <= now)) || null;
+      const today = localDateKey(now);
+      return (
+        candidates.slice(afterIdx + 1).find((c) => {
+          if (!c.slots.some((s) => s.cooldownUntil <= now)) return false;
+          const allModels = [c.model, ...c.fallbackModels];
+          return allModels.some((m) => !this.#isModelUnavailableToday(c.id, m, today));
+        }) || null
+      );
     };
 
     for (let pIdx = 0; pIdx < candidates.length; pIdx++) {
       const provider = candidates[pIdx];
+      const today = localDateKey(this.now());
+      const hasExplicitOverride = pIdx === 0 && Boolean(modelOverride);
+      const configuredModels = [provider.model, ...provider.fallbackModels];
+
       if (!provider.slots.length) {
         const msg = `Provider "${provider.name}" skipped: no non-empty API key found in ${provider.envNames.join(", ")}.`;
         failures.push(msg);
@@ -441,9 +677,39 @@ export class ProviderRouter {
         const nextReady = findNextReadyProvider(pIdx);
         if (nextReady && announcedTargetId !== nextReady.id) {
           announcedTargetId = nextReady.id;
-          notices.push(`[Routing Notice] ${msg} Falling back to "${nextReady.name}" (model: ${nextReady.model}).`);
+          notices.push(
+            `[Routing Notice] ${msg} Falling back to "${nextReady.name}" (model: ${this.getActiveModel(nextReady.id)}).`,
+          );
         }
         continue;
+      }
+
+      const candidateModels = hasExplicitOverride
+        ? [modelOverride]
+        : configuredModels.filter((m) => !this.#isModelUnavailableToday(provider.id, m, today));
+
+      if (!candidateModels.length) {
+        const msg = `Provider "${provider.name}" skipped: all configured models unavailable for ${today} (${configuredModels.join(", ")}).`;
+        failures.push(msg);
+        switchedFromPrior = true;
+        const nextReady = findNextReadyProvider(pIdx);
+        if (nextReady && announcedTargetId !== nextReady.id) {
+          announcedTargetId = nextReady.id;
+          notices.push(
+            `[Routing Notice] ${msg} Falling back to "${nextReady.name}" (model: ${this.getActiveModel(nextReady.id)}).`,
+          );
+        } else if (!nextReady) {
+          notices.push(`[Routing Notice] ${msg}`);
+        }
+        continue;
+      }
+
+      let rotatedFromModel =
+        !hasExplicitOverride && candidateModels[0] !== provider.model ? provider.model : null;
+      if (rotatedFromModel) {
+        notices.push(
+          `[Routing Notice] Provider "${provider.name}" primary model "${provider.model}" is marked unavailable for ${today} -> using fallback model "${candidateModels[0]}".`,
+        );
       }
 
       const activeSlot = this.activeKeyIdx.get(provider.id) % provider.slots.length;
@@ -455,116 +721,174 @@ export class ProviderRouter {
         provider.slots[preferredSlotIdx].cooldownUntil <= this.now();
       const startSlot = canPinSlot ? preferredSlotIdx : activeSlot;
       let triedAnySlot = false;
-      for (let offset = 0; offset < provider.slots.length; offset++) {
+      let modelCursor = 0;
+      let exhaustedModels = false;
+
+      for (let offset = 0; offset < provider.slots.length && !exhaustedModels; offset++) {
         const slotIdx = (startSlot + offset) % provider.slots.length;
         const slot = provider.slots[slotIdx];
         if (slot.cooldownUntil > this.now()) continue;
         triedAnySlot = true;
-        const epochAtStart = this.keyEpoch.get(provider.id);
-        const cooldownGenAtStart = slot.cooldownGen;
-        const rotated = attemptCount > 0 || switchedFromPrior;
-        attemptCount++;
 
-        const effectiveModel = pIdx === 0 && modelOverride ? modelOverride : provider.model;
-        const threadOverride = this.buildThreadOverride(provider, slotIdx, effectiveModel);
+        while (modelCursor < candidateModels.length) {
+          const epochAtStart = this.keyEpoch.get(provider.id);
+          const cooldownGenAtStart = slot.cooldownGen;
+          const rotated = attemptCount > 0 || switchedFromPrior || Boolean(rotatedFromModel);
+          attemptCount++;
 
-        const providerMeta = {
-          id: provider.id,
-          name: provider.name,
-          model: effectiveModel,
-          wireApi: provider.wireApi,
-          slotIdx,
-          keyLabel: slot.label,
-        };
+          const effectiveModel = candidateModels[modelCursor];
+          const threadOverride = this.buildThreadOverride(provider, slotIdx, effectiveModel);
 
-        try {
-          const result = await runAttempt({ threadOverride, providerMeta, rotated });
-          // Guard against a stale concurrent success clearing a newer 429 cooldown (M1).
-          if (slot.cooldownGen === cooldownGenAtStart) {
-            slot.failures = 0;
-            slot.cooldownUntil = 0;
-            slot.lastErrorKind = null;
-            slot.lastStatus = "healthy";
-          }
-          // Only update activeKeyIdx if no concurrent request rotated it while we were in flight,
-          // and don't overwrite activeKeyIdx merely because an existing thread pinned an older healthy slot.
-          const isPinnedReuse = canPinSlot && slotIdx === preferredSlotIdx && preferredSlotIdx !== activeSlot;
-          if (!isPinnedReuse && this.keyEpoch.get(provider.id) === epochAtStart && this.activeKeyIdx.get(provider.id) !== slotIdx) {
-            this.activeKeyIdx.set(provider.id, slotIdx);
-            this.keyEpoch.set(provider.id, epochAtStart + 1);
-          }
-          return { ...result, notices, providerMeta };
-        } catch (rawErr) {
-          const safeMsg = this.redact(rawErr?.message || String(rawErr));
-          const kind = classifyError({
-            message: safeMsg,
-            code: rawErr?.code,
-            statusCode: rawErr?.statusCode ?? rawErr?.status ?? rawErr?.httpStatusCode,
-            codexErrorInfo: rawErr?.codexErrorInfo,
-          });
-          failures.push(`${provider.name} ${slot.label}: ${safeMsg}`);
-          slot.lastErrorKind = kind;
-          slot.lastStatus = "error";
-          if (kind === "rate_limit") {
-            slot.failures++;
-            slot.cooldownGen++;
-            slot.lastStatus = "cooldown";
-            const retry = rawErr?.retryAfterMs;
-            const base = Math.min(this.cooldownMaxMs, this.cooldownBaseMs * 2 ** (slot.failures - 1));
-            const delay = Number.isFinite(retry) && retry > 0
-              ? Math.min(300_000, retry)
-              : Math.min(this.cooldownMaxMs, Math.max(0, base * (1 + (this.random() * 2 - 1) * this.jitterRatio)));
-            slot.cooldownUntil = Math.max(slot.cooldownUntil, this.now() + delay);
-          }
+          const providerMeta = {
+            id: provider.id,
+            name: provider.name,
+            model: effectiveModel,
+            rotatedFromModel,
+            transport: provider.transport,
+            wireApi: provider.wireApi,
+            baseUrl: provider.baseUrl,
+            codexEnvKey: slot.codexEnvKey,
+            slotIdx,
+            keyLabel: slot.label,
+          };
 
-          // Do not automatically replay a turn with an ambiguous execution outcome (e.g., workspace-write timeout or post-side-effect failure).
-          if (rawErr?.ambiguous && !allowAmbiguousFallback) {
-            throw new Error(
-              `[Routing Notice] Aborted automatic fallback because execution outcome is ambiguous: ${safeMsg}`,
-            );
-          }
+          try {
+            const result = await runAttempt({ threadOverride, providerMeta, rotated });
+            // Guard against a stale concurrent success clearing a newer 429 cooldown (M1).
+            if (slot.cooldownGen === cooldownGenAtStart) {
+              slot.failures = 0;
+              slot.cooldownUntil = 0;
+              slot.lastErrorKind = null;
+              slot.lastStatus = "healthy";
+            }
+            // Only update activeKeyIdx if no concurrent request rotated it while we were in flight,
+            // and don't overwrite activeKeyIdx merely because an existing thread pinned an older healthy slot.
+            const isPinnedReuse = canPinSlot && slotIdx === preferredSlotIdx && preferredSlotIdx !== activeSlot;
+            if (
+              !isPinnedReuse &&
+              this.keyEpoch.get(provider.id) === epochAtStart &&
+              this.activeKeyIdx.get(provider.id) !== slotIdx
+            ) {
+              this.activeKeyIdx.set(provider.id, slotIdx);
+              this.keyEpoch.set(provider.id, epochAtStart + 1);
+            }
+            return { ...result, notices, providerMeta };
+          } catch (rawErr) {
+            const safeMsg = this.redact(rawErr?.message || String(rawErr));
+            const kind = classifyError({
+              message: safeMsg,
+              code: rawErr?.code,
+              statusCode: rawErr?.statusCode ?? rawErr?.status ?? rawErr?.httpStatusCode,
+              codexErrorInfo: rawErr?.codexErrorInfo,
+            });
 
-          if (kind === "rate_limit") {
-            while (offset + 1 < provider.slots.length) {
-              const nextSlotIdx = (startSlot + offset + 1) % provider.slots.length;
-              if (provider.slots[nextSlotIdx].cooldownUntil > this.now()) {
-                offset++;
+            if (kind === "model_unavailable") {
+              if (rawErr?.ambiguous && !allowAmbiguousFallback) {
+                throw new Error(
+                  `[Routing Notice] Aborted automatic fallback because execution outcome is ambiguous: ${safeMsg}`,
+                );
+              }
+              if (hasExplicitOverride) {
+                throw new Error(safeMsg);
+              }
+              const errToday = localDateKey(this.now());
+              this.#markModelUnavailableToday(provider.id, effectiveModel, safeMsg, errToday);
+              failures.push(`${provider.name} (${effectiveModel}): ${safeMsg}`);
+              rotatedFromModel ??= effectiveModel;
+              modelCursor += 1;
+
+              if (modelCursor < candidateModels.length) {
+                const nextModel = candidateModels[modelCursor];
+                notices.push(
+                  `[Routing Notice] Provider "${provider.name}" model "${effectiveModel}" unavailable (404) -> rotated to fallback model "${nextModel}".`,
+                );
                 continue;
               }
-              this.activeKeyIdx.set(provider.id, nextSlotIdx);
-              this.keyEpoch.set(provider.id, (this.keyEpoch.get(provider.id) || 0) + 1);
-              notices.push(
-                `[Routing Notice] Provider "${provider.name}" key ${slot.label} hit 429 rate limit -> rotated to key ${provider.slots[nextSlotIdx].label}.`,
-              );
+
+              exhaustedModels = true;
+              switchedFromPrior = true;
+              const nextReady = findNextReadyProvider(pIdx);
+              if (nextReady) {
+                announcedTargetId = nextReady.id;
+                notices.push(
+                  `[Routing Notice] Provider "${provider.name}" exhausted configured models (${configuredModels.join(", ")}) with 404 -> switched to fallback provider "${nextReady.name}" (model: ${this.getActiveModel(nextReady.id)}).`,
+                );
+                break;
+              }
+              if (candidates.length === 1 && configuredModels.length === 1) {
+                throw new Error(safeMsg);
+              }
               break;
             }
-            if (offset + 1 < provider.slots.length) continue;
-            switchedFromPrior = true;
-            const nextReady = findNextReadyProvider(pIdx);
-            if (nextReady) {
-              announcedTargetId = nextReady.id;
-              notices.push(
-                `[Routing Notice] Provider "${provider.name}" exhausted all ${provider.slots.length} key(s) with 429 -> switched to fallback provider "${nextReady.name}" (model: ${nextReady.model}).`,
+
+            failures.push(`${provider.name} ${slot.label}: ${safeMsg}`);
+            slot.lastErrorKind = kind;
+            slot.lastStatus = "error";
+            if (kind === "rate_limit") {
+              slot.failures++;
+              slot.cooldownGen++;
+              slot.lastStatus = "cooldown";
+              const retry = rawErr?.retryAfterMs;
+              const base = Math.min(this.cooldownMaxMs, this.cooldownBaseMs * 2 ** (slot.failures - 1));
+              const delay =
+                Number.isFinite(retry) && retry > 0
+                  ? Math.min(300_000, retry)
+                  : Math.min(this.cooldownMaxMs, Math.max(0, base * (1 + (this.random() * 2 - 1) * this.jitterRatio)));
+              slot.cooldownUntil = Math.max(slot.cooldownUntil, this.now() + delay);
+            }
+
+            // Do not automatically replay a turn with an ambiguous execution outcome (e.g., workspace-write timeout or post-side-effect failure).
+            if (rawErr?.ambiguous && !allowAmbiguousFallback) {
+              throw new Error(
+                `[Routing Notice] Aborted automatic fallback because execution outcome is ambiguous: ${safeMsg}`,
               );
             }
-            break;
-          }
 
-          if (kind === "provider_down") {
-            switchedFromPrior = true;
-            const nextReady = findNextReadyProvider(pIdx);
-            if (nextReady) {
-              announcedTargetId = nextReady.id;
-              notices.push(
-                `[Routing Notice] Provider "${provider.name}" unavailable (${safeMsg}) -> switched to fallback provider "${nextReady.name}" (model: ${nextReady.model}).`,
-              );
+            if (kind === "rate_limit") {
+              while (offset + 1 < provider.slots.length) {
+                const nextSlotIdx = (startSlot + offset + 1) % provider.slots.length;
+                if (provider.slots[nextSlotIdx].cooldownUntil > this.now()) {
+                  offset++;
+                  continue;
+                }
+                this.activeKeyIdx.set(provider.id, nextSlotIdx);
+                this.keyEpoch.set(provider.id, (this.keyEpoch.get(provider.id) || 0) + 1);
+                notices.push(
+                  `[Routing Notice] Provider "${provider.name}" key ${slot.label} hit 429 rate limit -> rotated to key ${provider.slots[nextSlotIdx].label}.`,
+                );
+                break;
+              }
+              if (offset + 1 < provider.slots.length) break;
+              switchedFromPrior = true;
+              const nextReady = findNextReadyProvider(pIdx);
+              if (nextReady) {
+                announcedTargetId = nextReady.id;
+                notices.push(
+                  `[Routing Notice] Provider "${provider.name}" exhausted all ${provider.slots.length} key(s) with 429 -> switched to fallback provider "${nextReady.name}" (model: ${this.getActiveModel(nextReady.id)}).`,
+                );
+              }
+              offset = provider.slots.length;
+              break;
             }
-            break;
-          }
 
-          throw new Error(safeMsg);
+            if (kind === "provider_down") {
+              switchedFromPrior = true;
+              const nextReady = findNextReadyProvider(pIdx);
+              if (nextReady) {
+                announcedTargetId = nextReady.id;
+                notices.push(
+                  `[Routing Notice] Provider "${provider.name}" unavailable (${safeMsg}) -> switched to fallback provider "${nextReady.name}" (model: ${this.getActiveModel(nextReady.id)}).`,
+                );
+              }
+              offset = provider.slots.length;
+              break;
+            }
+
+            throw new Error(safeMsg);
+          }
         }
       }
+
       if (!triedAnySlot) {
         switchedFromPrior = true;
         const remaining = Math.min(...provider.slots.map((slot) => slot.cooldownUntil)) - this.now();
@@ -575,7 +899,7 @@ export class ProviderRouter {
           if (nextReady && announcedTargetId !== nextReady.id) {
             announcedTargetId = nextReady.id;
             notices.push(
-              `[Routing Notice] Provider "${provider.name}" has all keys cooling down (retry in ${etaSec}s) -> switched to fallback provider "${nextReady.name}" (model: ${nextReady.model}).`,
+              `[Routing Notice] Provider "${provider.name}" has all keys cooling down (retry in ${etaSec}s) -> switched to fallback provider "${nextReady.name}" (model: ${this.getActiveModel(nextReady.id)}).`,
             );
           } else if (!nextReady) {
             notices.push(`[Routing Notice] Provider "${provider.name}" has all keys cooling down. Retry in ${etaSec}s.`);
