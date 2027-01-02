@@ -5,6 +5,25 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-02
+
+### Security
+
+- Harden Windows `.cmd`/`.bat` shims in TUI mode: always deliver prompts via PTY `stdin` to block `cmd.exe` command injection, `%VAR%` secret expansion, and multiline truncation; quote/escape batch arguments and reject unsafe expansion/newline characters.
+- Strip case-mismatched `keyEnv` variants from child environments on Windows, scope TUI `childEnv` to the active key slot only, sort secrets longest-first before redaction, and redact top-level JSON-RPC stdio errors.
+
+### Fixed
+
+- Preserve `session_meta.model_provider` across TUI `codex resume` turns, serialize concurrent TUI turns per `thread_id`, wait for composer readiness before bracketed-paste submission, and handle split ANSI DSR queries / POSIX `script` process-group cleanup.
+- Normalize `snake_case` `codex_error_info` values so 404 model rotation and 429 key rotation trigger accurately on rollout errors, and preserve `thread_id` across same-slot 404 model rotations.
+- Record `codex_thread` `compact` token usage in the cost ledger, guard the compaction 50ms timer race and `before=after` reporting, block mid-turn `fork`, and inject provider overrides when forking uncached persisted threads.
+- Harden `codex_review` diff collection with `git ls-files -z` (UTF-8 paths), `lstat` symlink non-dereference, bounded reads for untracked files, and Git command timeouts.
+- Enforce JSON-RPC 2.0 notification/envelope compliance, wire `notifications/cancelled` to abort active turns, reset wedged `app-server` control RPCs on timeout, enforce strict tool argument validation (`additionalProperties: false`), reject negative ledger limits, and warn on `stderr` when ledger appends fail.
+
+### Changed
+
+- Rewrite all four MCP tool and parameter descriptions (`codex_exec`, `codex_review`, `codex_thread`, `codex_ledger`) for TDQS clarity: consistent terminology, sibling disambiguation, when to call / not call, defaults and constraints, return formats, and error recovery guidance.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

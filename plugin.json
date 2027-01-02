@@ -1,7 +1,7 @@
 {
   "name": "antigravity-codex-subagent",
   "displayName": "Antigravity Codex Subagent",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": "theaug1308",
   "repository": "https://github.com/theaug1308/antigravity-codex-subagent",
   "description": "Antigravity plugin & MCP bridge over codex app-server to orchestrate subagents running third-party models on any OpenAI-compatible provider with key rotation, role-based effort, and a token cost ledger.",
