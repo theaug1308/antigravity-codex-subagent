@@ -78,9 +78,10 @@ function extractInfoHttpStatus(info) {
 function classifyCodexErrorInfo(info) {
   if (!info) return null;
   if (typeof info === "string") {
-    if (RATE_LIMIT_CODEX_ERRORS.has(info)) return "rate_limit";
-    if (PROVIDER_DOWN_CODEX_ERRORS.has(info)) return "provider_down";
-    if (MODEL_UNAVAILABLE_CODEX_ERRORS.has(info)) return "model_unavailable";
+    const norm = info.trim().replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+    if (RATE_LIMIT_CODEX_ERRORS.has(norm)) return "rate_limit";
+    if (PROVIDER_DOWN_CODEX_ERRORS.has(norm)) return "provider_down";
+    if (MODEL_UNAVAILABLE_CODEX_ERRORS.has(norm)) return "model_unavailable";
     return null;
   }
   if (typeof info !== "object" || Array.isArray(info)) return null;
@@ -123,7 +124,7 @@ export function classifyError(errOrMessage = "") {
   }
 
   const codexKind = classifyCodexErrorInfo(errObj?.codexErrorInfo);
-  if (codexKind) return codexKind;
+  if (codexKind && !(codexKind === "model_unavailable" && hasNon404Http)) return codexKind;
 
   const upperCode = code.toUpperCase();
   if (["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EPIPE"].includes(upperCode)) {
@@ -256,14 +257,29 @@ function parseProviderEntry(id, raw, env, childEnv, secrets, nextEnvSeq) {
         `Provider "${id}" has an invalid env var name in "keyEnv". Pass an environment variable name, never a raw key.`,
       );
     }
-    const rawVal = env[envName];
+    const matchKey =
+      typeof env[envName] === "string" && env[envName].trim()
+        ? envName
+        : process.platform === "win32"
+          ? Object.keys(env).find((k) => k.toLowerCase() === envName.toLowerCase() && typeof env[k] === "string" && env[k].trim()) ??
+            envName
+          : envName;
+    const rawVal = env[matchKey];
+
+    // Remove source env var from childEnv (including case variants on Windows) so custom non-*KEY* names are never inherited by subagent shells.
+    delete childEnv[envName];
+    delete childEnv[matchKey];
+    if (process.platform === "win32") {
+      const lower = envName.toLowerCase();
+      for (const key of Object.keys(childEnv)) {
+        if (key.toLowerCase() === lower) delete childEnv[key];
+      }
+    }
+
     if (typeof rawVal !== "string" || !rawVal.trim()) continue;
 
     const parts = rawVal.split(",").map((s) => s.trim()).filter(Boolean);
     if (!parts.length) continue;
-
-    // Remove source env var from childEnv so custom non-*KEY* names are never inherited by subagent shells.
-    delete childEnv[envName];
 
     // Always bind normalized secret(s) to collision-free synthetic env vars (safe for Windows case-insensitivity and hyphen/underscore IDs).
     parts.forEach((secret, subIdx) => {
@@ -329,8 +345,10 @@ export class ProviderRouter {
     this.enabled = Boolean(rawConfig);
 
     collectEnvSecrets(env, this.secrets);
+    this.sortedSecrets = [];
 
     if (!rawConfig) {
+      this.#rebuildSortedSecrets();
       this.defaultProvider = null;
       this.fallbackOrder = [];
       return;
@@ -354,6 +372,7 @@ export class ProviderRouter {
       }
     }
     this.endpoints.sort((a, b) => b.match.length - a.match.length);
+    this.#rebuildSortedSecrets();
 
     const requestedDefault = env.CODEX_PROVIDER || rawConfig.defaultProvider || Object.keys(entries)[0];
     if (!this.providers.has(requestedDefault)) {
@@ -509,10 +528,31 @@ export class ProviderRouter {
     return avail?.activeModel ?? this.providers.get(providerId)?.model ?? "default";
   }
 
+  #rebuildSortedSecrets() {
+    this.sortedSecrets = [...this.secrets]
+      .filter((s) => typeof s === "string" && s.length >= 6)
+      .sort((a, b) => b.length - a.length);
+  }
+
+  getScopedChildEnv(activeCodexEnvKey = null) {
+    if (!this.enabled || !activeCodexEnvKey) return this.childEnv;
+    const scoped = { ...this.childEnv };
+    for (const key of Object.keys(scoped)) {
+      if (key.startsWith("__AGY_CODEX_KEY_") && key !== activeCodexEnvKey) {
+        delete scoped[key];
+      }
+    }
+    return scoped;
+  }
+
   redact(text = "") {
     let out = String(text);
-    for (const secret of this.secrets) {
-      if (secret && secret.length >= 6 && out.includes(secret)) {
+    const orderedSecrets =
+      this.sortedSecrets.length === this.secrets.size
+        ? this.sortedSecrets
+        : [...this.secrets].filter((s) => typeof s === "string" && s.length >= 6).sort((a, b) => b.length - a.length);
+    for (const secret of orderedSecrets) {
+      if (out.includes(secret)) {
         out = out.split(secret).join("[REDACTED_KEY]");
       }
     }
@@ -609,7 +649,7 @@ export class ProviderRouter {
         `Unknown provider "${startId}". Available: ${[...this.providers.keys()].join(", ")}.`,
       );
     }
-    const order = [startId, ...this.fallbackOrder.filter((id) => id !== startId)];
+    const order = [...new Set([startId, ...this.fallbackOrder])];
     return order.map((id) => this.providers.get(id));
   }
 
@@ -635,6 +675,15 @@ export class ProviderRouter {
   async execute(preferredProviderId, modelOverride, runAttempt, options = {}) {
     const allowAmbiguousFallback = options.allowAmbiguousFallback !== false;
     const preferredSlotIdx = Number.isInteger(options.preferredSlotIdx) ? options.preferredSlotIdx : null;
+    const signal = options.signal || null;
+    const throwIfAborted = () => {
+      if (signal?.aborted) {
+        const reason = signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || "Request cancelled."));
+        throw reason;
+      }
+    };
+
+    throwIfAborted();
 
     if (!this.enabled) {
       const meta = {
@@ -650,6 +699,7 @@ export class ProviderRouter {
         threadOverride: modelOverride ? { model: modelOverride } : {},
         providerMeta: meta,
         rotated: false,
+        credentialRotated: false,
       });
       return { ...res, notices: [], providerMeta: meta };
     }
@@ -740,10 +790,12 @@ export class ProviderRouter {
         triedAnySlot = true;
 
         while (modelCursor < candidateModels.length) {
+          throwIfAborted();
           const epochAtStart = this.keyEpoch.get(provider.id);
           const cooldownGenAtStart = slot.cooldownGen;
-          // `rotated` tracks in-call retry/provider-switch only so reused threads stay alive when a daily fallback model is steady.
+          // `rotated` tracks in-call retry/provider-switch; `credentialRotated` distinguishes key/provider change from same-slot 404 model rotation.
           const rotated = attemptCount > 0 || switchedFromPrior;
+          const credentialRotated = switchedFromPrior || offset > 0;
           attemptCount++;
 
           const effectiveModel = candidateModels[modelCursor];
@@ -763,7 +815,7 @@ export class ProviderRouter {
           };
 
           try {
-            const result = await runAttempt({ threadOverride, providerMeta, rotated });
+            const result = await runAttempt({ threadOverride, providerMeta, rotated, credentialRotated });
             // Guard against a stale concurrent success clearing a newer 429 cooldown (M1).
             if (slot.cooldownGen === cooldownGenAtStart) {
               slot.failures = 0;
@@ -784,6 +836,7 @@ export class ProviderRouter {
             }
             return { ...result, notices, providerMeta, attemptRotated: rotated };
           } catch (rawErr) {
+            throwIfAborted();
             const safeMsg = this.redact(rawErr?.message || String(rawErr));
             const kind = classifyError({
               message: safeMsg,

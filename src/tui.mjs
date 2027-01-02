@@ -45,6 +45,7 @@ signal.signal(signal.SIGTERM, forward_term)
 signal.signal(signal.SIGINT, forward_term)
 stdin_fd = sys.stdin.fileno()
 stdin_open = True
+dsr_tail = b""
 while True:
     rfds = [master] + ([stdin_fd] if stdin_open else [])
     try: r, _, _ = select.select(rfds, [], [], 0.1)
@@ -54,9 +55,13 @@ while True:
         except OSError: data = b""
         if not data: break
         os.write(sys.stdout.fileno(), data)
-        if b"\\x1b[6n" in data:
+        combined = dsr_tail + data
+        if b"\\x1b[6n" in combined:
+            dsr_tail = b""
             try: os.write(master, b"\\x1b[1;1R")
             except OSError: pass
+        else:
+            dsr_tail = combined[-3:]
     if stdin_open and stdin_fd in r:
         try: inp = os.read(stdin_fd, 4096)
         except OSError: inp = b""
@@ -313,6 +318,7 @@ export function buildTuiArgs({
   prompt,
   resumeThreadId = null,
   platform = process.platform,
+  forceStdin = false,
 }) {
   const args = [];
   if (resumeThreadId) args.push("resume");
@@ -320,7 +326,8 @@ export function buildTuiArgs({
   if (model && model !== "default") args.push("-m", model);
   args.push("-s", sandbox, "-a", "never", "-C", cwd);
   args.push("-c", "check_for_update_on_startup=false");
-  args.push("-c", `projects.${JSON.stringify(cwd)}.trust_level="trusted"`);
+  // Use a TOML inline table value so dotted directory paths (e.g. ~/.gemini/..., github.com/...) are never split by `-c` dotted-key parsing.
+  args.push("-c", `projects={${JSON.stringify(cwd)}={trust_level="trusted"}}`);
   if (providerMeta && providerMeta.id !== "codex-default" && runtimeProviderId) {
     args.push("-c", `model_provider=${JSON.stringify(runtimeProviderId)}`);
     args.push("-c", `model_providers.${runtimeProviderId}.name=${JSON.stringify(providerMeta.name)}`);
@@ -331,7 +338,7 @@ export function buildTuiArgs({
   if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
   if (resumeThreadId) args.push(resumeThreadId);
 
-  const deliverViaStdin = isOversizedCliPrompt(prompt, platform);
+  const deliverViaStdin = Boolean(prompt) && (Boolean(forceStdin) || isOversizedCliPrompt(prompt, platform));
   if (!deliverViaStdin && prompt) {
     // Prefix `--` so leading-dash prompts (e.g. markdown bullets `- Fix X`) are never parsed as CLI flags.
     args.push("--", prompt);
@@ -406,13 +413,19 @@ export function spawnInPty(cmd, args, options = {}) {
     });
   }
 
-  // Fallback to POSIX `script` when python3 is unavailable.
+  // Fallback to POSIX `script` when python3 is unavailable; run in its own session/process group for clean teardown.
   const quoteSh = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-  if (platform === "darwin") {
-    return spawn("script", ["-q", "/dev/null", cmd, ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-  }
-  const cmdStr = [cmd, ...args].map(quoteSh).join(" ");
-  return spawn("script", ["-q", "-e", "-c", cmdStr, "/dev/null"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const scriptChild =
+    platform === "darwin"
+      ? spawn("script", ["-q", "/dev/null", cmd, ...args], { cwd, env, stdio: ["pipe", "pipe", "pipe"], detached: true })
+      : spawn("script", ["-q", "-e", "-c", [cmd, ...args].map(quoteSh).join(" "), "/dev/null"], {
+          cwd,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
+        });
+  scriptChild.__agyProcessGroup = true;
+  return scriptChild;
 }
 
 function listRolloutFiles(sessionsRoot) {
@@ -434,6 +447,11 @@ function listRolloutFiles(sessionsRoot) {
   };
   walk(sessionsRoot, 0);
   return files;
+}
+
+export function resolveCodexSessionsRoot(env = process.env) {
+  const codexHome = env.CODEX_HOME ? resolve(env.CODEX_HOME) : join(homedir(), ".codex");
+  return join(codexHome, "sessions");
 }
 
 export function findRolloutBySessionId(sessionsRoot, sessionId) {
@@ -477,11 +495,21 @@ function terminateChild(child) {
   try {
     if (child.stdin?.writable) child.stdin.write("\x03\x03");
   } catch {}
+  if (child.__agyProcessGroup && Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {}
+  }
   try {
     child.kill("SIGTERM");
   } catch {}
   // Allow POSIX python3 wrapper up to ~600ms to escalate SIGKILL to the child process group first.
   setTimeout(() => {
+    if (child.__agyProcessGroup && Number.isInteger(child.pid) && child.pid > 0) {
+      try {
+        if (child.exitCode === null) process.kill(-child.pid, "SIGKILL");
+      } catch {}
+    }
     try {
       if (child.exitCode === null) child.kill("SIGKILL");
     } catch {}
@@ -501,26 +529,48 @@ export async function runTuiTurn({
   childEnv = env,
   resolveSpawn = null,
   platform = process.platform,
+  signal = null,
 }) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || "Codex TUI turn cancelled."));
+  }
   const codexHome = env.CODEX_HOME ? resolve(env.CODEX_HOME) : join(homedir(), ".codex");
   const sessionsRoot = join(codexHome, "sessions");
   const startedAtMs = Date.now();
-  const nonce = `${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
-  const runtimeProviderId =
-    providerMeta && providerMeta.id !== "codex-default"
-      ? `agy_${providerMeta.id}_k${(providerMeta.slotIdx ?? 0) + 1}_${nonce}`
-      : null;
 
   const priorFiles = new Set(listRolloutFiles(sessionsRoot));
   let trackedRollout = resumeThreadId ? findRolloutBySessionId(sessionsRoot, resumeThreadId) : null;
   let initialLineCount = 0;
   let baseTotal = null;
+  let priorModelProvider = null;
   if (trackedRollout) {
     try {
       const prior = parseRolloutFile(trackedRollout);
       initialLineCount = prior.lineCount;
       baseTotal = prior.cumulativeTotal;
+      if (typeof prior.modelProvider === "string" && /^[A-Za-z0-9_-]+$/.test(prior.modelProvider)) {
+        priorModelProvider = prior.modelProvider;
+      }
     } catch {}
+  }
+
+  const nonce = `${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+  const runtimeProviderId =
+    providerMeta && providerMeta.id !== "codex-default"
+      ? priorModelProvider || `agy_${providerMeta.id}_k${(providerMeta.slotIdx ?? 0) + 1}_${nonce}`
+      : null;
+
+  const rawBin = env.CODEX_BIN || "codex";
+  const mockScript = env.CODEX_TUI_SCRIPT || env.CODEX_NODE_SCRIPT;
+  // Never pass prompt through cmd.exe argv on Windows .cmd/.bat shims (prevents command injection, %VAR% leaks, and \n truncation).
+  let isWindowsCmdShim = false;
+  if (!mockScript && platform === "win32") {
+    if (resolveSpawn) {
+      const probe = resolveSpawn(rawBin, [], childEnv, platform);
+      isWindowsCmdShim = Boolean(probe.spawnOptions?.windowsVerbatimArguments);
+    } else {
+      isWindowsCmdShim = /\.(cmd|bat)$/i.test(rawBin);
+    }
   }
 
   const { args, deliverViaStdin } = buildTuiArgs({
@@ -533,10 +583,9 @@ export async function runTuiTurn({
     prompt,
     resumeThreadId,
     platform,
+    forceStdin: isWindowsCmdShim,
   });
 
-  const rawBin = env.CODEX_BIN || "codex";
-  const mockScript = env.CODEX_TUI_SCRIPT || env.CODEX_NODE_SCRIPT;
   let child;
   if (mockScript) {
     child = spawn(process.execPath, [mockScript, ...args], {
@@ -560,19 +609,32 @@ export async function runTuiTurn({
   return await new Promise((resolveTurn, rejectTurn) => {
     let settled = false;
     let ptyTail = "";
+    let sawPtyOutput = false;
+    let sawComposerPrompt = false;
     let stdinDelivered = false;
     let stdinDebounceTimer = null;
     let stdinMaxTimer = null;
+    let stdinSubmitTimer = null;
     let pollTimer = null;
     let timeoutTimer = null;
     let childExited = false;
     let childExitCode = null;
 
+    const onAbort = () => {
+      const err = signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || "Codex TUI turn cancelled."));
+      err.cancelled = true;
+      err.ambiguous = true;
+      finish(false, err);
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
     const cleanup = () => {
       clearTimeout(stdinDebounceTimer);
       clearTimeout(stdinMaxTimer);
+      clearTimeout(stdinSubmitTimer);
       clearInterval(pollTimer);
       clearTimeout(timeoutTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
     };
 
     const finish = (ok, val) => {
@@ -605,17 +667,45 @@ export async function runTuiTurn({
         if (child.stdin?.writable) {
           // Strip embedded bracketed-paste delimiters so diff content cannot close paste mode early.
           const safePaste = String(prompt).replace(/\x1b\[20[01]~/g, "");
-          child.stdin.write(`\x1b[200~${safePaste}\x1b[201~\r`);
+          const payload = `\x1b[200~${safePaste}\x1b[201~`;
+          const CHUNK_SIZE = 4_096;
+          for (let i = 0; i < payload.length; i += CHUNK_SIZE) {
+            child.stdin.write(payload.slice(i, i + CHUNK_SIZE));
+          }
+          // Send Enter after ConPTY key-event drain + codex-rs paste-burst suppression window so multiline pastes always submit.
+          const submitDelayMs = 550 + Math.min(950, Math.ceil(payload.length / 250));
+          stdinSubmitTimer = setTimeout(() => {
+            try {
+              if (!settled && child.stdin?.writable) child.stdin.write("\r");
+            } catch {}
+          }, submitDelayMs);
         }
       } catch {}
     };
 
     const appendPty = (chunk) => {
-      ptyTail += chunk.toString("utf8");
+      const textChunk = chunk.toString("utf8");
+      ptyTail += textChunk;
       if (ptyTail.length > MAX_PTY_OUTPUT_CHARS) ptyTail = ptyTail.slice(-MAX_PTY_OUTPUT_CHARS);
       if (deliverViaStdin && !stdinDelivered) {
+        // Real Codex TUI renders the composer prompt glyph `›` (\u203a) once the input pane is mounted and listening.
+        if (!sawComposerPrompt && ptyTail.includes("\u203a")) {
+          sawComposerPrompt = true;
+          clearTimeout(stdinDebounceTimer);
+          clearTimeout(stdinMaxTimer);
+          stdinDebounceTimer = setTimeout(deliverPromptIfNeeded, 250);
+          return;
+        }
+        if (sawComposerPrompt) return;
+        if (!sawPtyOutput) {
+          sawPtyOutput = true;
+          // Real ConPTY emits init escape bytes before codex.exe mounts its composer; wait for `›` first with a safe ceiling,
+          // while keeping fast 250ms/1200ms timers for lightweight mock scripts.
+          clearTimeout(stdinMaxTimer);
+          stdinMaxTimer = setTimeout(deliverPromptIfNeeded, mockScript ? 1_200 : 4_500);
+        }
         clearTimeout(stdinDebounceTimer);
-        stdinDebounceTimer = setTimeout(deliverPromptIfNeeded, 250);
+        stdinDebounceTimer = setTimeout(deliverPromptIfNeeded, mockScript ? 250 : 2_500);
       }
     };
 
@@ -623,8 +713,9 @@ export async function runTuiTurn({
     child.stderr?.on("data", appendPty);
 
     if (deliverViaStdin) {
-      // Hard max-wait ceiling ensures continuous TUI spinner redraws cannot starve debounce forever.
-      stdinMaxTimer = setTimeout(deliverPromptIfNeeded, 1_200);
+      // Allow cold-start wrapper startup (e.g. Windows PowerShell Add-Type compilation) before first PTY output arrives.
+      const coldCeilingMs = Math.min(10_000, Math.max(1_200, Math.floor(timeoutMs * 0.5)));
+      stdinMaxTimer = setTimeout(deliverPromptIfNeeded, coldCeilingMs);
     }
 
     const inspectRollout = (allowExitFallback) => {

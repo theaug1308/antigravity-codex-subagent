@@ -237,14 +237,19 @@ public static class AgyConPtyRunner {
         var stdout = Console.OpenStandardOutput();
         byte[] buf = new byte[4096];
         byte[] dsrReply = Encoding.ASCII.GetBytes("\x1b[1;1R");
+        string dsrTail = "";
         try {
           int n;
           while ((n = outStream.Read(buf, 0, buf.Length)) > 0) {
             stdout.Write(buf, 0, n);
             stdout.Flush();
             string chunk = Encoding.ASCII.GetString(buf, 0, n);
-            if (chunk.Contains("\x1b[6n")) {
+            string combined = dsrTail + chunk;
+            if (combined.Contains("\x1b[6n")) {
+              dsrTail = "";
               lock (writeLock) { try { inStream.Write(dsrReply, 0, dsrReply.Length); inStream.Flush(); } catch {} }
+            } else {
+              dsrTail = combined.Length > 3 ? combined.Substring(combined.Length - 3) : combined;
             }
           }
         } catch {}

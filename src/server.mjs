@@ -3,7 +3,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { lstat, open, readlink } from "node:fs/promises";
 import { delimiter, dirname, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -21,7 +21,7 @@ import {
   summarizeLedgerData,
 } from "./ledger.mjs";
 import { ProviderRouter, resolveRotationStatePath } from "./providers.mjs";
-import { checkPtySupport, runTuiTurn } from "./tui.mjs";
+import { checkPtySupport, findRolloutBySessionId, resolveCodexSessionsRoot, runTuiTurn } from "./tui.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -96,6 +96,51 @@ function findWindowsExecutable(bin, env) {
 }
 
 const UNSAFE_WIN_CMD_CHARS_RE = /[%"!&|<>^\r\n]/;
+const UNSAFE_WIN_CMD_ARG_CHARS_RE = /[\r\n%!]/;
+
+function quoteWindowsCmdArg(raw) {
+  const s = String(raw);
+  if (UNSAFE_WIN_CMD_ARG_CHARS_RE.test(s)) {
+    const err = new Error(
+      "Refusing to pass unsafe Windows cmd.exe expansion or newline characters (%, !, CR, LF) in batch arguments.",
+    );
+    err.code = "EINVAL";
+    throw err;
+  }
+  let crt = '"';
+  let bs = 0;
+  for (const ch of s) {
+    if (ch === "\\") {
+      bs += 1;
+    } else if (ch === '"') {
+      crt += `${"\\".repeat(bs * 2 + 1)}"`;
+      bs = 0;
+    } else {
+      if (bs > 0) {
+        crt += "\\".repeat(bs);
+        bs = 0;
+      }
+      crt += ch;
+    }
+  }
+  if (bs > 0) crt += "\\".repeat(bs * 2);
+  crt += '"';
+
+  // Escape shell metacharacters whenever cmd.exe's quote toggle is outside quotes (triple-caret survives both `cmd /c` and `.cmd` `%*` / `IF (...)`).
+  let out = "";
+  let inCmdQuote = false;
+  for (const ch of crt) {
+    if (ch === '"') {
+      inCmdQuote = !inCmdQuote;
+      out += ch;
+    } else if (!inCmdQuote && /[&|<>()^]/.test(ch)) {
+      out += `^^^${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 export function resolveCodexSpawn(codexBin, args, env = process.env, platform = process.platform) {
   if (platform !== "win32") {
@@ -116,8 +161,7 @@ export function resolveCodexSpawn(codexBin, args, env = process.env, platform = 
       err.code = "EINVAL";
       throw err;
     }
-    const quoteArg = (s) => `"${String(s).replace(/"/g, '""')}"`;
-    const cmdLine = `"${[quoteArg(target), ...args.map((a) => (/[\s()]/.test(a) ? quoteArg(a) : a))].join(" ")}"`;
+    const cmdLine = `"${[`"${target}"`, ...args.map(quoteWindowsCmdArg)].join(" ")}"`;
     return {
       cmd: env.ComSpec || env.COMSPEC || "cmd.exe",
       args: ["/d", "/v:off", "/s", "/c", cmdLine],
@@ -137,66 +181,130 @@ export const TOOLS = [
   {
     name: "codex_exec",
     description:
-      "Delegate a subagent task to `codex app-server` using any configured OpenAI-compatible provider. Specify `role` (fixer/verify/reviewer/architect) to auto-select reasoning effort (medium/high/xhigh/max). Supports multi-turn `thread_id`, rate-limit key rotation with cooldown, fallback routing, and cache-aware cost logging.",
+      "Execute a coding, debugging, verification, or architecture task in a Codex subagent over the configured `app-server` or interactive `tui` transport. Call this tool when delegating a new task, letting a subagent edit workspace files, or sending the next turn on a completed session `thread_id`; do not call it for standalone Git diff reviews, mid-turn steering, context compaction, or spend lookups. Use `codex_exec` for general prompts, file edits, and normal follow-up turns on a completed session `thread_id`; use `codex_review` instead when reviewing Git diffs or commits, and use `codex_thread` instead when compacting, forking, or steering an in-flight `app-server` turn. Returns text containing optional `[Routing Notice]` lines, `[thread_id: <id>]`, the redacted subagent reply, and `[Usage]` / `[Cache Warning]` lines. Common errors (`isError: true`): missing/invalid `prompt` or `cwd` (fix inputs); HTTP `403` client check on `app-server` (set provider `transport` to `\"tui\"`); HTTP `404` model error when `model` is explicitly set (omit `model` to allow `fallbackModels` rotation); all API keys in `429` cooldown (wait the reported retry ETA); ambiguous `workspace-write` timeout or post-edit failure (inspect workspace `git diff` before retrying).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["prompt"],
       properties: {
-        prompt: { type: "string", description: "Self-contained instructions for the subagent." },
+        prompt: {
+          type: "string",
+          description:
+            "Required non-empty instructions for the Codex subagent (e.g., \"Fix null-header handling in src/auth.js and run unit tests\").",
+        },
         role: {
           type: "string",
           enum: ROLES,
-          description: "Subagent role: fixer (medium), verify (high), reviewer (xhigh), architect (max).",
+          description:
+            "Optional preset that selects default reasoning effort when `effort` is omitted: `fixer` (`medium`), `verify` (`high`), `reviewer` (`xhigh`), or `architect` (`max`). Defaults to none (`CODEX_DEFAULT_EFFORT` or CLI default).",
         },
-        provider: { type: "string", description: "Optional provider profile ID from providers.json." },
-        thread_id: { type: "string", description: "Optional thread_id from a previous call to continue the same session." },
-        cwd: { type: "string", description: "Working directory (used when starting a new thread)." },
-        model: { type: "string", description: "Optional model override for the primary provider." },
+        provider: {
+          type: "string",
+          description:
+            "Optional provider profile ID from `providers.json` (e.g., \"deepseek\"). Defaults to `CODEX_PROVIDER`, `defaultProvider`, or the pinned provider of `thread_id`.",
+        },
+        thread_id: {
+          type: "string",
+          description:
+            "Optional session `thread_id` from a prior `codex_exec` or `codex_thread` `fork` call to continue conversation context (e.g., \"019c1a2b-...\"). Starts a fresh thread with a `[Routing Notice]` if the active provider, transport, or key slot changed.",
+        },
+        cwd: {
+          type: "string",
+          description:
+            "Optional existing directory path for subagent execution (e.g., \"/repo/packages/api\"). Defaults to the pinned session directory when reusing `thread_id`, or the MCP server working directory.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional model name override for the primary provider profile (e.g., \"gpt-5-codex\"). Defaults to the provider profile active model (`CODEX_DEFAULT_MODEL` when `providers.json` is disabled); setting `model` disables automatic `fallbackModels` rotation on HTTP 404.",
+        },
         sandbox: {
           type: "string",
           enum: ["read-only", "workspace-write"],
-          description: "Sandbox mode (`read-only` default; `workspace-write` to let the subagent edit files).",
+          description:
+            "Optional filesystem/command sandbox mode: `read-only` (default, or `CODEX_DEFAULT_SANDBOX`; safe for automatic retry/fallback) or `workspace-write` (allows file edits and commands; aborts automatic replay after side effects).",
         },
         effort: {
           type: "string",
           enum: ["low", "medium", "high", "xhigh", "max"],
-          description: "Optional explicit reasoning effort (overrides role default).",
+          description:
+            "Optional explicit reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Overrides the `role` default and `CODEX_DEFAULT_EFFORT`.",
         },
-        ephemeral: { type: "boolean", description: "Do not persist session files to disk (default true)." },
-        timeout_ms: { type: "number", description: "Turn timeout in ms (5000..600000, default 180000)." },
+        ephemeral: {
+          type: "boolean",
+          description:
+            "Optional session persistence flag (default `true`). Set `true` to discard `app-server` rollout files after completion; set `false` to persist rollouts on disk so the session `thread_id` can be branched via `codex_thread` (`action: \"fork\"`). Note: `tui` transport always writes local rollout files.",
+        },
+        timeout_ms: {
+          type: "number",
+          description:
+            "Optional turn timeout in milliseconds, clamped to `5000..600000` (default `180000`, or `CODEX_TIMEOUT_MS`, e.g., `300000` for large refactors).",
+        },
       },
     },
   },
   {
     name: "codex_review",
     description:
-      "Run an independent code review on a Git repository's uncommitted changes, branch diff, or commit. Defaults to role `reviewer` (`xhigh` effort). On `app-server` providers uses `review/start` (`native`, default) or `git diff`/`git show` (`diff`). On `tui` providers runs an agentic read-only TUI review when `mode` is omitted (labelled `[Review Mode: agentic-tui]`), or pre-collected `diff` mode when explicitly requested.",
+      "Review uncommitted working-tree changes, a branch diff, a specific commit, or custom scope in `read-only` sandbox mode using a Codex subagent at `xhigh` reasoning effort. Call this tool for independent, single-turn code or security review of local changes; do not call it when the subagent needs to modify files or maintain a multi-turn session `thread_id`. Use `codex_review` for single-turn `read-only` Git or custom-scope reviews; use `codex_exec` instead when you need `workspace-write` edits, arbitrary shell workflows, or a reusable session `thread_id` for follow-up questions. Returns text with optional `[Routing Notice]` or `[Review Mode: agentic-tui]` header, redacted review findings, and `[Usage]` / `[Cache Warning]` lines (no `thread_id`). Common errors (`isError: true`): `cwd` is not a Git repository for Git targets (pass the repo root, or set `uncommitted: false` with `prompt` for non-Git review); both `base` and `commit` provided (pass only one); `review/start` unsupported by upstream on `app-server` or `mode: \"native\"` requested on `tui` (retry with `mode: \"diff\"`); all API keys in `429` cooldown (wait the reported retry ETA).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["cwd"],
       properties: {
-        cwd: { type: "string", description: "Path to the Git repository." },
-        provider: { type: "string", description: "Optional provider profile ID from providers.json." },
+        cwd: {
+          type: "string",
+          description:
+            "Required path to an existing directory to review (must be inside a Git repository unless `uncommitted` is `false` and `prompt` is non-empty, e.g., \"/workspace/my-repo\").",
+        },
+        provider: {
+          type: "string",
+          description:
+            "Optional provider profile ID from `providers.json` (e.g., \"openrouter\"). Defaults to `CODEX_PROVIDER` or `defaultProvider`.",
+        },
         mode: {
           type: "string",
           enum: ["native", "diff"],
-          description: "Review mode: `native` (`review/start`, app-server only) or `diff` (`git diff`/`git show`). Omit on `tui` providers for agentic read-only review.",
+          description:
+            "Optional review execution mode: `native` (`review/start`, default on `app-server` unless overridden by `CODEX_REVIEW_MODE` or provider `reviewMode`; unsupported on `tui`) or `diff` (sends pre-collected `git diff`/`git show` capped at 200 KB). Omit on `tui` transport to run an agentic read-only TUI review.",
         },
-        prompt: { type: "string", description: "Custom review instructions." },
-        uncommitted: { type: "boolean", description: "Review staged, unstaged, and untracked changes (default true)." },
-        base: { type: "string", description: "Review diff against this base branch (mutually exclusive with `commit`)." },
-        commit: { type: "string", description: "Review a specific commit SHA (mutually exclusive with `base`)." },
-        model: { type: "string", description: "Optional model override." },
-        timeout_ms: { type: "number", description: "Review timeout in ms (5000..600000, default 180000)." },
+        prompt: {
+          type: "string",
+          description:
+            "Optional review instructions (e.g., \"Focus on race conditions and SQL injection\"). Appended as extra focus for Git targets, or used as the sole custom review scope when `uncommitted` is `false` and neither `base` nor `commit` is set.",
+        },
+        uncommitted: {
+          type: "boolean",
+          description:
+            "Optional flag to review staged, unstaged, and untracked working-tree changes (default `true` when `base` and `commit` are omitted). Set `false` together with `prompt` (and without `base`/`commit`) to run a custom non-Git review.",
+        },
+        base: {
+          type: "string",
+          description:
+            "Optional base branch or Git ref to diff `base...HEAD` against (e.g., \"main\" or \"origin/release\"). Must not start with `-`; mutually exclusive with `commit`.",
+        },
+        commit: {
+          type: "string",
+          description:
+            "Optional single commit SHA or ref to inspect via `git show` (e.g., \"a1b2c3d\" or \"HEAD~1\"). Must not start with `-`; mutually exclusive with `base`.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional model name override for the primary provider profile (e.g., \"deepseek-reasoner\"). Defaults to the provider profile active model; setting `model` disables automatic `fallbackModels` rotation on HTTP 404.",
+        },
+        timeout_ms: {
+          type: "number",
+          description:
+            "Optional review timeout in milliseconds, clamped to `5000..600000` (default `180000`, or `CODEX_TIMEOUT_MS`).",
+        },
       },
     },
   },
   {
     name: "codex_thread",
     description:
-      "Manage an existing app-server Codex thread: `compact` context in place (reports before/after context token usage when available), `fork` a persisted (`ephemeral: false`) thread into a new thread_id without altering the original, or `steer` an in-flight turn with an additional instruction without cancelling it.",
+      "Control an existing `app-server` session `thread_id` by compacting context in place (`compact`), branching a persisted session into a new `thread_id` (`fork`), or injecting guidance into a running turn (`steer`). Call this tool only to manage an existing `app-server` session `thread_id` returned by `codex_exec`; do not call it to start a new session, send a normal turn after a turn has already completed, or operate on `tui` transport sessions. Use `codex_thread` for in-place context compaction, non-destructive session branching, or mid-turn steering of an active turn; use `codex_exec` instead when starting a session or sending the next turn to an idle `thread_id`. Returns `[thread_id: <id>]` with `[Compaction]` before/after token counts (`compact`), `[thread_id: <new_id>]` leaving the original session intact (`fork`), or confirmation of the steered `turnId` (`steer`). Common errors (`isError: true`): provider uses `transport: \"tui\"` (supported on `app-server` only); thread not loaded in active `app-server` process on `compact` (continue via `codex_exec` instead); source thread started with `ephemeral: true` or missing rollout on `fork` (start forkable threads with `codex_exec` `ephemeral: false`); no in-flight turn on `steer` (send a normal follow-up turn via `codex_exec` with `thread_id`).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -205,19 +313,45 @@ export const TOOLS = [
         action: {
           type: "string",
           enum: ["compact", "fork", "steer"],
-          description: "Thread operation: `compact`, `fork`, or `steer`.",
+          description:
+            "Required lifecycle operation on `thread_id`: `compact` (summarize context in place), `fork` (clone a persisted `ephemeral: false` thread into a new `thread_id`), or `steer` (append `prompt` to an in-flight turn without cancelling it).",
         },
-        thread_id: { type: "string", description: "Target thread_id from a prior codex_exec call." },
-        prompt: { type: "string", description: "Additional steering instruction (required for `steer`)." },
-        cwd: { type: "string", description: "Optional working directory override (for `fork`)." },
+        thread_id: {
+          type: "string",
+          description:
+            "Required target session `thread_id` from a prior `codex_exec` or `codex_thread` `fork` call (e.g., \"019c1a2b-...\").",
+        },
+        prompt: {
+          type: "string",
+          description:
+            "Additional steering instruction injected into the running turn (required and non-empty when `action` is `steer`; ignored for `compact` and `fork`, e.g., \"Also verify Windows path quoting\").",
+        },
+        cwd: {
+          type: "string",
+          description:
+            "Optional existing working directory override for the newly branched session (used only when `action` is `fork`; defaults to the source thread `cwd`).",
+        },
         sandbox: {
           type: "string",
           enum: ["read-only", "workspace-write"],
-          description: "Optional sandbox override (for `fork`).",
+          description:
+            "Optional sandbox mode override (`read-only` or `workspace-write`) for the newly branched session (used only when `action` is `fork`; defaults to the source thread sandbox mode).",
         },
-        model: { type: "string", description: "Optional model override (for `fork`)." },
-        ephemeral: { type: "boolean", description: "Whether the forked thread is ephemeral (for `fork`)." },
-        timeout_ms: { type: "number", description: "Operation timeout in ms (5000..600000)." },
+        model: {
+          type: "string",
+          description:
+            "Optional model name override for the newly branched session (used only when `action` is `fork`; defaults to the source thread model or provider profile active model).",
+        },
+        ephemeral: {
+          type: "boolean",
+          description:
+            "Optional persistence flag for the newly branched session (used only when `action` is `fork`; defaults to the source thread `ephemeral` setting, typically `false`).",
+        },
+        timeout_ms: {
+          type: "number",
+          description:
+            "Optional operation timeout in milliseconds, clamped to `5000..600000` (default `180000` or `CODEX_TIMEOUT_MS` for `compact`; default `30000` for `fork` and `steer`).",
+        },
       },
     },
   },
@@ -233,22 +367,69 @@ export const TOOLS = [
       },
     },
     description:
-      "Inspect the subagent token cost ledger, estimated spend/savings, cache warnings, and live key-pool health.",
+      "Read cumulative token totals, weighted cache-hit rates, estimated USD spend and savings, daily model-rotation state, recent run entries, and live API key-pool health from the local cost ledger without spawning a Codex subagent. Call this tool when the user asks about token usage, cost, cache efficiency, unavailable models today, or `429` key cooldowns; do not call it routinely after every subagent turn, because `codex_exec` and `codex_review` already append per-turn `[Usage]` and `[Cache Warning]` lines. Use `codex_ledger` for offline usage history and key-pool diagnostics; use `codex_exec` or `codex_review` instead when running tasks or code reviews. Returns human-readable summary text (or pretty-printed JSON when `format` is `\"json\"`) alongside `structuredContent` (`{ ledgerPath, disabled, cacheWarnThreshold, totals, poolHealth, recent }`), and renders the Codex Usage UI in MCP Apps hosts. Common errors (`isError: true`): ledger file cannot be read due to permissions or path type (fix `CODEX_LEDGER_FILE` permissions/path, or set `CODEX_LEDGER_FILE=off` to disable disk reads while still returning live `poolHealth`).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        limit: { type: "number", description: "Number of recent runs to list (default 20, max 100, 0 for totals only)." },
-        format: { type: "string", enum: ["text", "json"], description: "Output format (`text` default or `json`)." },
+        limit: {
+          type: "number",
+          description:
+            "Optional number of most recent cost-ledger entries to return: `0` for aggregate totals and key-pool health only, or `1..100` (floored to integer, clamped to `100`, default `20`, e.g., `10`).",
+        },
+        format: {
+          type: "string",
+          enum: ["text", "json"],
+          description:
+            "Optional text content serialization format: `text` (default human-readable report) or `json` (machine-readable JSON matching `structuredContent`).",
+        },
       },
     },
   },
 ];
 
-export function validateExecArgs(args = {}, env = process.env) {
+const EXEC_ALLOWED_KEYS = new Set(Object.keys(TOOLS[0].inputSchema.properties));
+const REVIEW_ALLOWED_KEYS = new Set(Object.keys(TOOLS[1].inputSchema.properties));
+const THREAD_ALLOWED_KEYS = new Set(Object.keys(TOOLS[2].inputSchema.properties));
+const LEDGER_ALLOWED_KEYS = new Set(Object.keys(TOOLS[3].inputSchema.properties));
+
+function normalizeToolArgsObject(rawArgs, allowedKeys, toolName) {
+  const args = rawArgs === undefined ? {} : rawArgs;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error(`Invalid arguments for ${toolName}: expected a JSON object.`);
+  }
+  for (const key of Object.keys(args)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Unknown argument "${key}" for ${toolName}. Allowed: ${[...allowedKeys].join(", ")}.`);
+    }
+  }
+  return args;
+}
+
+function validateOptionalTimeout(rawTimeout) {
+  if (rawTimeout !== undefined && (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0)) {
+    throw new Error("`timeout_ms` must be a positive finite number.");
+  }
+}
+
+export function validateExecArgs(rawArgs = {}, env = process.env) {
+  const args = normalizeToolArgsObject(rawArgs, EXEC_ALLOWED_KEYS, "codex_exec");
   if (typeof args.prompt !== "string" || !args.prompt.trim()) {
     throw new Error("`prompt` must be a non-empty string.");
   }
+  if (args.ephemeral !== undefined && typeof args.ephemeral !== "boolean") {
+    throw new Error("`ephemeral` must be a boolean.");
+  }
+  if (args.provider !== undefined && typeof args.provider !== "string") {
+    throw new Error("`provider` must be a string.");
+  }
+  if (args.thread_id !== undefined && typeof args.thread_id !== "string") {
+    throw new Error("`thread_id` must be a string.");
+  }
+  if (args.model !== undefined && typeof args.model !== "string") {
+    throw new Error("`model` must be a string.");
+  }
+  validateOptionalTimeout(args.timeout_ms);
   const cwd = resolveDir(args.cwd, false);
   const sandbox = args.sandbox ?? env.CODEX_DEFAULT_SANDBOX ?? "read-only";
   if (!SANDBOXES.has(sandbox)) {
@@ -278,25 +459,46 @@ export function validateExecArgs(args = {}, env = process.env) {
 }
 
 function validateGitRef(value, label) {
-  const ref = String(value).trim();
+  if (typeof value !== "string") {
+    throw new Error(`Invalid ${label}: expected a string.`);
+  }
+  const ref = value.trim();
   if (!ref || ref.startsWith("-")) {
     throw new Error(`Invalid ${label} "${ref}".`);
   }
   return ref;
 }
 
-export function validateReviewArgs(args = {}, env = process.env) {
+export function validateReviewArgs(rawArgs = {}, env = process.env) {
+  const args = normalizeToolArgsObject(rawArgs, REVIEW_ALLOWED_KEYS, "codex_review");
   const cwd = resolveDir(args?.cwd, true);
-  if (args.base && args.commit) {
+  if (args.uncommitted !== undefined && typeof args.uncommitted !== "boolean") {
+    throw new Error("`uncommitted` must be a boolean.");
+  }
+  if (args.provider !== undefined && typeof args.provider !== "string") {
+    throw new Error("`provider` must be a string.");
+  }
+  if (args.prompt !== undefined && typeof args.prompt !== "string") {
+    throw new Error("`prompt` must be a string.");
+  }
+  if (args.model !== undefined && typeof args.model !== "string") {
+    throw new Error("`model` must be a string.");
+  }
+  validateOptionalTimeout(args.timeout_ms);
+  if (args.base !== undefined && args.commit !== undefined && args.base !== "" && args.commit !== "") {
     throw new Error("Specify either `base` or `commit`, not both.");
   }
   let target;
-  if (args.base) {
+  if (args.base !== undefined && args.base !== "") {
     target = { type: "baseBranch", branch: validateGitRef(args.base, "base") };
-  } else if (args.commit) {
+  } else if (args.commit !== undefined && args.commit !== "") {
     target = { type: "commit", sha: validateGitRef(args.commit, "commit") };
-  } else if (typeof args.prompt === "string" && args.prompt.trim() && args.uncommitted === false) {
-    target = { type: "custom", instructions: args.prompt.trim() };
+  } else if (args.uncommitted === false) {
+    if (typeof args.prompt === "string" && args.prompt.trim()) {
+      target = { type: "custom", instructions: args.prompt.trim() };
+    } else {
+      throw new Error("When `uncommitted` is false, specify `base`, `commit`, or a non-empty `prompt`.");
+    }
   } else {
     target = { type: "uncommittedChanges" };
   }
@@ -320,6 +522,20 @@ export function validateReviewArgs(args = {}, env = process.env) {
   };
 }
 
+export function validateLedgerArgs(rawArgs = {}) {
+  const args = normalizeToolArgsObject(rawArgs, LEDGER_ALLOWED_KEYS, "codex_ledger");
+  if (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isFinite(args.limit) || args.limit < 0)) {
+    throw new Error("`limit` must be a non-negative finite number.");
+  }
+  if (args.format !== undefined && args.format !== "text" && args.format !== "json") {
+    throw new Error(`Invalid format "${args.format}". Allowed: text, json.`);
+  }
+  return {
+    limit: args.limit,
+    format: args.format === "json" ? "json" : "text",
+  };
+}
+
 function decodeUtf8Clean(buf) {
   let end = buf.length;
   let cont = 0;
@@ -338,13 +554,23 @@ function decodeUtf8Clean(buf) {
   return buf.subarray(0, end).toString("utf8");
 }
 
-function runGitBounded(gitArgs, cwd, maxBytes = MAX_DIFF_BYTES) {
+function runGitBounded(gitArgs, cwd, maxBytes = MAX_DIFF_BYTES, timeoutMs = 15_000) {
   return new Promise((resolveGit, rejectGit) => {
     const child = spawn("git", gitArgs, { cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const chunks = [];
     let totalBytes = 0;
     let truncated = false;
+    let timedOut = false;
     let stderr = "";
+    const timer =
+      typeof timeoutMs === "number" && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            try {
+              child.kill("SIGTERM");
+            } catch {}
+          }, timeoutMs)
+        : null;
 
     child.stdout.on("data", (chunk) => {
       if (truncated) return;
@@ -362,8 +588,18 @@ function runGitBounded(gitArgs, cwd, maxBytes = MAX_DIFF_BYTES) {
     child.stderr.on("data", (chunk) => {
       if (stderr.length < 4096) stderr += chunk.toString("utf8");
     });
-    child.on("error", rejectGit);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      rejectGit(err);
+    });
     child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        const err = new Error(`git ${gitArgs[0]} timed out after ${timeoutMs}ms`);
+        err.timedOut = true;
+        rejectGit(err);
+        return;
+      }
       if (!truncated && code !== 0) {
         const err = new Error(stderr.trim() || `git ${gitArgs[0]} exited with code ${code}`);
         err.code = code;
@@ -420,13 +656,10 @@ async function collectGitReviewPrompt(cwd, target, extraPrompt) {
     diffText = diffRes.stdout;
     truncated = diffRes.truncated;
 
-    const untrackedRes = await runGitBounded(["ls-files", "--others", "--exclude-standard"], cwd, 64_000).catch(() => ({
+    const untrackedRes = await runGitBounded(["ls-files", "-z", "--others", "--exclude-standard"], cwd, 64_000).catch(() => ({
       stdout: "",
     }));
-    const untrackedFiles = untrackedRes.stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const untrackedFiles = untrackedRes.stdout.split("\0").filter(Boolean);
     if (untrackedFiles.length && !truncated) {
       let budget = MAX_DIFF_BYTES - Buffer.byteLength(diffText, "utf8");
       const sections = [];
@@ -437,17 +670,36 @@ async function collectGitReviewPrompt(cwd, target, extraPrompt) {
         }
         const absPath = resolve(cwd, relPath);
         try {
-          const buf = await readFile(absPath);
-          const isBinary = buf.subarray(0, 8192).includes(0);
+          const st = await lstat(absPath);
           let section;
-          if (isBinary) {
-            section = `diff --git a/${relPath} b/${relPath}\nnew file\nBinary file ${relPath} not shown`;
+          if (st.isSymbolicLink()) {
+            const linkTarget = await readlink(absPath);
+            section = `diff --git a/${relPath} b/${relPath}\nnew file mode 120000\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1 @@\n+${linkTarget}`;
+          } else if (!st.isFile()) {
+            section = `# Untracked special file skipped: ${relPath}`;
           } else {
-            const text = buf.toString("utf8");
-            const lines = text.split(/\r?\n/);
-            if (lines.length && lines[lines.length - 1] === "") lines.pop();
-            const added = lines.map((l) => `+${l}`).join("\n");
-            section = `diff --git a/${relPath} b/${relPath}\nnew file\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${added}`;
+            const readCap = Math.min(st.size, Math.max(budget + 64, 8_192));
+            const buf = Buffer.alloc(readCap);
+            const fh = await open(absPath, "r");
+            let bytesRead = 0;
+            try {
+              const readRes = await fh.read(buf, 0, readCap, 0);
+              bytesRead = readRes.bytesRead;
+            } finally {
+              await fh.close();
+            }
+            const slice = buf.subarray(0, bytesRead);
+            const isBinary = slice.subarray(0, 8192).includes(0);
+            if (isBinary) {
+              section = `diff --git a/${relPath} b/${relPath}\nnew file\nBinary file ${relPath} not shown`;
+            } else {
+              if (st.size > bytesRead) truncated = true;
+              const text = decodeUtf8Clean(slice);
+              const lines = text.split(/\r?\n/);
+              if (lines.length && lines[lines.length - 1] === "") lines.pop();
+              const added = lines.map((l) => `+${l}`).join("\n");
+              section = `diff --git a/${relPath} b/${relPath}\nnew file\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${added}`;
+            }
           }
           const secBytes = Buffer.byteLength(section, "utf8");
           if (secBytes > budget) {
@@ -484,7 +736,8 @@ async function collectGitReviewPrompt(cwd, target, extraPrompt) {
   return `${instructions}\nDo not run commands or modify files; review the provided diff directly.\n\nTarget: ${label}\n\n\`\`\`diff\n${body}\n\`\`\`${truncatedNote}`;
 }
 
-export function validateThreadArgs(args = {}, env = process.env) {
+export function validateThreadArgs(rawArgs = {}, env = process.env) {
+  const args = normalizeToolArgsObject(rawArgs, THREAD_ALLOWED_KEYS, "codex_thread");
   const action = typeof args.action === "string" ? args.action.trim() : "";
   if (!THREAD_ACTIONS.has(action)) {
     throw new Error(`Invalid thread action "${action}". Allowed: compact, fork, steer.`);
@@ -493,12 +746,21 @@ export function validateThreadArgs(args = {}, env = process.env) {
   if (!threadId) {
     throw new Error("`thread_id` must be a non-empty string.");
   }
+  if (args.ephemeral !== undefined && typeof args.ephemeral !== "boolean") {
+    throw new Error("`ephemeral` must be a boolean.");
+  }
+  if (args.model !== undefined && typeof args.model !== "string") {
+    throw new Error("`model` must be a string.");
+  }
+  validateOptionalTimeout(args.timeout_ms);
   let prompt = null;
   if (action === "steer") {
     if (typeof args.prompt !== "string" || !args.prompt.trim()) {
       throw new Error("`prompt` must be a non-empty string when action is `steer`.");
     }
     prompt = args.prompt;
+  } else if (args.prompt !== undefined && typeof args.prompt !== "string") {
+    throw new Error("`prompt` must be a string.");
   }
   let cwd = null;
   if (args.cwd !== undefined) {
@@ -661,6 +923,8 @@ export class CodexAppServer {
     this.nextId = 1;
     this.pending = new Map();
     this.turns = new Map();
+    this.activeTuiThreads = new Set();
+    this.compactedThreads = new Set();
     this.threadMeta = new Map();
     this.threadTokenTotals = new Map();
     this.threadLastUsage = new Map();
@@ -677,6 +941,7 @@ export class CodexAppServer {
       this.threadMeta.delete(oldest);
       this.threadTokenTotals.delete(oldest);
       this.threadLastUsage.delete(oldest);
+      this.compactedThreads.delete(oldest);
     }
   }
 
@@ -759,6 +1024,7 @@ export class CodexAppServer {
       this.threadTokenTotals.clear();
       this.threadLastUsage.clear();
       this.retiredTurnIds.clear();
+      this.compactedThreads.clear();
       const stderrSnippet = this.router.redact(this.stderrTail.trim().split(/\r?\n/).slice(-3).join(" | "));
       const err =
         errOrReason instanceof Error
@@ -834,14 +1100,32 @@ export class CodexAppServer {
     }
   }
 
+  #resetWedgedChild(targetChild) {
+    if (!targetChild || this.child !== targetChild || this.turns.size > 0) return;
+    this.child = null;
+    this.ready = null;
+    this.threadMeta.clear();
+    this.threadTokenTotals.clear();
+    this.threadLastUsage.clear();
+    this.retiredTurnIds.clear();
+    this.compactedThreads.clear();
+    try {
+      targetChild.kill("SIGTERM");
+    } catch {}
+  }
+
   rpc(method, params, timeoutMs = CONTROL_RPC_TIMEOUT_MS) {
     const id = this.nextId++;
+    const childAtSend = this.child;
     return new Promise((resolveRpc, rejectRpc) => {
       const waiter = { resolve: resolveRpc, reject: rejectRpc, timer: null };
       if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
         waiter.timer = setTimeout(() => {
           if (this.pending.get(id) !== waiter) return;
           this.pending.delete(id);
+          if (method === "thread/start" || method === "thread/fork") {
+            this.#resetWedgedChild(childAtSend);
+          }
           const err = new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms.`);
           err.timedOut = true;
           rejectRpc(err);
@@ -950,7 +1234,8 @@ export class CodexAppServer {
       tracker.compacted = true;
       if (tracker.resolveOnCompacted && !tracker.sawTurnStarted) {
         setTimeout(() => {
-          if (this.turns.get(threadId) !== tracker) return;
+          if (this.turns.get(threadId) !== tracker || tracker.sawTurnStarted) return;
+          if (tracker.turnId) this.#retireTurnId(tracker.turnId);
           if (tracker.latestTotal) this.#rememberTokenTotal(threadId, tracker.latestTotal);
           if (tracker.latestLast) this.#rememberLastUsage(threadId, tracker.latestLast);
           tracker.resolve({
@@ -1022,6 +1307,12 @@ export class CodexAppServer {
     if (this.turns.has(threadId)) {
       return Promise.reject(new Error(`Thread ${threadId} already has an active turn.`));
     }
+    const signal = options.signal || null;
+    if (signal?.aborted) {
+      const err = signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || "Codex turn cancelled."));
+      err.cancelled = true;
+      return Promise.reject(err);
+    }
 
     return new Promise((resolveTurn, rejectTurn) => {
       let settled = false;
@@ -1032,8 +1323,21 @@ export class CodexAppServer {
         resolveTurnIdWaiter = res;
       });
 
+      const onAbort = () => {
+        if (activeTurnId) {
+          this.#retireTurnId(activeTurnId);
+          this.rpc("turn/interrupt", { threadId, turnId: activeTurnId }, INTERRUPT_RPC_TIMEOUT_MS).catch(() => {});
+        }
+        const err = signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || "Codex turn cancelled."));
+        err.cancelled = true;
+        if (startSent) err.ambiguous = true;
+        finish(false, err);
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
       const cleanup = () => {
         clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
         if (this.turns.get(threadId) === tracker) {
           this.turns.delete(threadId);
         }
@@ -1140,14 +1444,20 @@ export class CodexAppServer {
       cacheWarnThreshold: this.cacheWarnThreshold,
       cacheHint: hints.length ? hints.join("; ") : null,
     });
-    await appendLedgerRecord(record, this.env).catch(() => {});
+    await appendLedgerRecord(record, this.env).catch((err) => {
+      process.stderr.write(
+        `[${SERVER_NAME}] Failed to append cost ledger: ${this.router.redact(err?.message || String(err))}\n`,
+      );
+    });
     return formatUsageLines(record);
   }
 
-  async exec(rawArgs) {
+  async exec(rawArgs, options = {}) {
     const cfg = validateExecArgs(rawArgs, this.env);
+    const signal = options.signal || null;
 
     const pinnedMeta = cfg.threadId ? this.threadMeta.get(cfg.threadId) : null;
+    const priorManualCompact = cfg.threadId ? this.compactedThreads.delete(cfg.threadId) : false;
     const preferredProvider = cfg.provider || pinnedMeta?.providerId || null;
     if (this.router.getTransport(preferredProvider) !== "tui") {
       await this.ensureStarted();
@@ -1162,41 +1472,55 @@ export class CodexAppServer {
       await this.router.execute(
       preferredProvider,
       effectiveModel,
-      async ({ threadOverride, providerMeta: meta, rotated }) => {
+      async ({ threadOverride, providerMeta: meta, credentialRotated = false }) => {
         if (meta.transport === "tui") {
           let resumeThreadId = null;
           let threadResetNotice = null;
-          if (cfg.threadId && !rotated) {
+          if (cfg.threadId && !credentialRotated) {
             const sameTransport = pinnedMeta && pinnedMeta.transport === "tui";
             const sameProvider = sameTransport && pinnedMeta.providerId === meta.id;
             const sameSlot = sameTransport && pinnedMeta.slotIdx === meta.slotIdx;
-            if (!sameTransport || !sameProvider || !sameSlot) {
+            const hasRollout =
+              sameSlot && Boolean(findRolloutBySessionId(resolveCodexSessionsRoot(this.env), cfg.threadId));
+            if (!sameTransport || !sameProvider || !sameSlot || !hasRollout) {
               const reason = !sameTransport
                 ? "previous session used a different transport or is not tracked"
                 : !sameProvider
                   ? `provider changed (${pinnedMeta.providerId} -> ${meta.id})`
-                  : "active API key slot changed";
+                  : !sameSlot
+                    ? "active API key slot changed"
+                    : "previous session rollout is no longer on disk";
               threadResetNotice = `[Routing Notice] Started new TUI session on "${meta.name}" because thread ${cfg.threadId} could not be reused (${reason}).`;
             } else {
               resumeThreadId = cfg.threadId;
             }
-          } else if (rotated && cfg.threadId) {
-            threadResetNotice = `[Routing Notice] Started new TUI session on "${meta.name}" because previous thread ${cfg.threadId} could not continue on its original key/provider/model.`;
+          } else if (credentialRotated && cfg.threadId) {
+            threadResetNotice = `[Routing Notice] Started new TUI session on "${meta.name}" because previous thread ${cfg.threadId} could not continue on its original key/provider.`;
           }
 
-          const tuiRes = await runTuiTurn({
-            prompt: cfg.prompt,
-            cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta?.cwd || cfg.cwd,
-            sandbox: cfg.sandbox,
-            effort: cfg.effort,
-            model: threadOverride.model || meta.model,
-            providerMeta: meta,
-            resumeThreadId,
-            timeoutMs: cfg.timeoutMs,
-            env: this.env,
-            childEnv: this.router.childEnv,
-            resolveSpawn: resolveCodexSpawn,
-          });
+          if (resumeThreadId && this.activeTuiThreads.has(resumeThreadId)) {
+            throw new Error(`Thread ${resumeThreadId} already has an active turn.`);
+          }
+          if (resumeThreadId) this.activeTuiThreads.add(resumeThreadId);
+          let tuiRes;
+          try {
+            tuiRes = await runTuiTurn({
+              prompt: cfg.prompt,
+              cwd: cfg.hasExplicitCwd ? cfg.cwd : pinnedMeta?.cwd || cfg.cwd,
+              sandbox: cfg.sandbox,
+              effort: cfg.effort,
+              model: threadOverride.model || meta.model,
+              providerMeta: meta,
+              resumeThreadId,
+              timeoutMs: cfg.timeoutMs,
+              env: this.env,
+              childEnv: this.router.getScopedChildEnv(meta.codexEnvKey),
+              resolveSpawn: resolveCodexSpawn,
+              signal,
+            });
+          } finally {
+            if (resumeThreadId) this.activeTuiThreads.delete(resumeThreadId);
+          }
           if (tuiRes.model) meta.model = tuiRes.model;
           const activeThreadId = tuiRes.threadId || resumeThreadId || `tui_${Date.now()}`;
           this.#rememberThread(activeThreadId, {
@@ -1221,7 +1545,7 @@ export class CodexAppServer {
         let activeThreadId = null;
         let threadResetNotice = null;
 
-        if (cfg.threadId && !rotated) {
+        if (cfg.threadId && !credentialRotated) {
           const sameProcess = pinnedMeta && pinnedMeta.transport !== "tui" && pinnedMeta.processGen === this.processGen;
           const sameProvider = sameProcess && pinnedMeta.providerId === meta.id;
           const sameSlot = sameProcess && pinnedMeta.slotIdx === meta.slotIdx;
@@ -1244,7 +1568,7 @@ export class CodexAppServer {
               transport: "app-server",
             });
           }
-        } else if (rotated && cfg.threadId) {
+        } else if (credentialRotated && cfg.threadId) {
           threadResetNotice = `[Routing Notice] Started new thread on "${meta.name}" because previous thread ${cfg.threadId} could not continue on its original key/provider.`;
         }
 
@@ -1292,12 +1616,14 @@ export class CodexAppServer {
                 cfg.timeoutMs,
               ),
             cfg.timeoutMs,
+            { signal },
           );
         } catch (err) {
           if (err?.timedOut) {
             this.threadMeta.delete(activeThreadId);
             this.threadTokenTotals.delete(activeThreadId);
             this.threadLastUsage.delete(activeThreadId);
+            this.compactedThreads.delete(activeThreadId);
           }
           throw err;
         }
@@ -1309,7 +1635,7 @@ export class CodexAppServer {
           resetNotice: threadResetNotice,
         };
       },
-      { allowAmbiguousFallback, preferredSlotIdx },
+      { allowAmbiguousFallback, preferredSlotIdx, signal },
     );
 
     const usageLines = await this.#finalizeUsage({
@@ -1318,7 +1644,7 @@ export class CodexAppServer {
       effort: cfg.effort,
       tokenUsage,
       threadId,
-      compacted,
+      compacted: Boolean(compacted || priorManualCompact),
       resetOrRotated: Boolean(resetNotice || attemptRotated),
     });
     const safeText = this.router.redact(text);
@@ -1331,8 +1657,9 @@ export class CodexAppServer {
     return parts.join("\n\n");
   }
 
-  async review(rawArgs) {
+  async review(rawArgs, options = {}) {
     const cfg = validateReviewArgs(rawArgs, this.env);
+    const signal = options.signal || null;
     if (this.router.getTransport(cfg.provider) !== "tui") {
       await this.ensureStarted();
     }
@@ -1368,8 +1695,9 @@ export class CodexAppServer {
             providerMeta: meta,
             timeoutMs: cfg.timeoutMs,
             env: this.env,
-            childEnv: this.router.childEnv,
+            childEnv: this.router.getScopedChildEnv(meta.codexEnvKey),
             resolveSpawn: resolveCodexSpawn,
+            signal,
           });
           if (tuiRes.model) meta.model = tuiRes.model;
           return {
@@ -1423,6 +1751,7 @@ export class CodexAppServer {
                   cfg.timeoutMs,
                 ),
               cfg.timeoutMs,
+              { signal },
             );
             return { ...turnRes, reviewLabel: null };
           }
@@ -1430,6 +1759,7 @@ export class CodexAppServer {
             threadId,
             () => this.rpc("review/start", { threadId, target: cfg.target }, cfg.timeoutMs),
             cfg.timeoutMs,
+            { signal },
           );
           return { ...turnRes, reviewLabel: null };
         } finally {
@@ -1438,7 +1768,7 @@ export class CodexAppServer {
           this.threadLastUsage.delete(threadId);
         }
       },
-      { allowAmbiguousFallback: true },
+      { allowAmbiguousFallback: true, signal },
     );
 
     const usageLines = await this.#finalizeUsage({
@@ -1459,8 +1789,9 @@ export class CodexAppServer {
     return parts.join("\n\n");
   }
 
-  async threadAction(rawArgs) {
+  async threadAction(rawArgs, options = {}) {
     const cfg = validateThreadArgs(rawArgs, this.env);
+    const signal = options.signal || null;
     const meta = this.threadMeta.get(cfg.threadId) || null;
     const inferredTransport =
       meta?.transport ??
@@ -1481,10 +1812,15 @@ export class CodexAppServer {
         cfg.threadId,
         () => this.rpc("thread/compact/start", { threadId: cfg.threadId }, cfg.timeoutMs),
         cfg.timeoutMs,
-        { resolveOnCompacted: true },
+        { resolveOnCompacted: true, signal },
       );
-      const afterLast = turnRes.lastUsage || this.threadLastUsage.get(cfg.threadId) || null;
-      const afterTotal = turnRes.totalUsage || this.threadTokenTotals.get(cfg.threadId) || null;
+      if (this.compactedThreads.has(cfg.threadId)) this.compactedThreads.delete(cfg.threadId);
+      this.compactedThreads.add(cfg.threadId);
+      while (this.compactedThreads.size > MAX_THREAD_META) {
+        this.compactedThreads.delete(this.compactedThreads.values().next().value);
+      }
+      const afterLast = turnRes.lastUsage ?? null;
+      const afterTotal = turnRes.totalUsage ?? null;
       const lines = [`[thread_id: ${cfg.threadId}]`, "Thread compacted in place."];
       if (beforeLast || afterLast) {
         const b = beforeLast?.inputTokens ?? "N/A";
@@ -1497,6 +1833,24 @@ export class CodexAppServer {
       } else {
         lines.push("[Compaction] token usage before/after: unavailable");
       }
+      if (turnRes.tokenUsage) {
+        const providerEntry = meta.providerId ? this.router.providers.get(meta.providerId) : null;
+        const usageLines = await this.#finalizeUsage({
+          providerMeta: {
+            id: meta.providerId || "codex-default",
+            name: providerEntry?.name || meta.providerId || "codex-default",
+            model: meta.model || providerEntry?.model || "default",
+            transport: "app-server",
+          },
+          role: null,
+          effort: "compact",
+          tokenUsage: turnRes.tokenUsage,
+          threadId: cfg.threadId,
+          compacted: true,
+          resetOrRotated: false,
+        });
+        if (usageLines.length) lines.push("", ...usageLines);
+      }
       return lines.join("\n");
     }
 
@@ -1506,25 +1860,44 @@ export class CodexAppServer {
           `Thread fork is not supported for transport "tui". Use transport "app-server" to fork threads.`,
         );
       }
+      if (this.turns.has(cfg.threadId) || this.activeTuiThreads.has(cfg.threadId)) {
+        throw new Error(`Cannot fork thread "${cfg.threadId}" while a turn is in flight.`);
+      }
       if (meta?.ephemeral === true) {
         throw new Error(
           `Cannot fork ephemeral thread "${cfg.threadId}" (no persisted rollout on disk). Start forkable threads with codex_exec({ ephemeral: false, ... }).`,
         );
       }
       await this.ensureStarted();
+      const resolvedEphemeral = cfg.ephemeral ?? meta?.ephemeral ?? false;
       const forkParams = {
         threadId: cfg.threadId,
         approvalPolicy: "never",
+        ephemeral: resolvedEphemeral,
         ...(cfg.cwd ? { cwd: cfg.cwd } : {}),
         ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
-        ...(cfg.ephemeral !== undefined ? { ephemeral: cfg.ephemeral } : meta ? { ephemeral: meta.ephemeral } : {}),
       };
-      if (meta?.providerId && this.router.enabled && this.router.providers.has(meta.providerId)) {
-        const provider = this.router.providers.get(meta.providerId);
-        const slotIdx = meta.slotIdx < provider.slots.length ? meta.slotIdx : this.router.getActiveSlotIdx(meta.providerId);
+      const targetProviderId =
+        meta?.providerId && this.router.providers.has(meta.providerId)
+          ? meta.providerId
+          : this.router.enabled
+            ? this.router.defaultProvider
+            : null;
+      let resolvedSlotIdx = meta?.slotIdx ?? 0;
+      let resolvedModel = cfg.model || meta?.model || null;
+      if (targetProviderId && this.router.enabled && this.router.providers.has(targetProviderId)) {
+        const provider = this.router.providers.get(targetProviderId);
         if (provider.slots.length) {
-          const inheritedModel = cfg.model || meta.model || this.router.getActiveModel(meta.providerId);
-          Object.assign(forkParams, this.router.buildThreadOverride(provider, slotIdx, inheritedModel));
+          const now = this.router.now();
+          const metaSlotHealthy =
+            meta &&
+            Number.isInteger(meta.slotIdx) &&
+            meta.slotIdx >= 0 &&
+            meta.slotIdx < provider.slots.length &&
+            provider.slots[meta.slotIdx].cooldownUntil <= now;
+          resolvedSlotIdx = metaSlotHealthy ? meta.slotIdx : this.router.getActiveSlotIdx(targetProviderId);
+          resolvedModel = cfg.model || meta?.model || this.router.getActiveModel(targetProviderId);
+          Object.assign(forkParams, this.router.buildThreadOverride(provider, resolvedSlotIdx, resolvedModel));
         }
       } else if (cfg.model) {
         forkParams.model = cfg.model;
@@ -1545,12 +1918,12 @@ export class CodexAppServer {
       const newThreadId = res?.thread?.id;
       if (!newThreadId) throw new Error("Codex app-server did not return a forked thread id.");
       this.#rememberThread(newThreadId, {
-        providerId: meta?.providerId ?? (this.router.enabled ? this.router.defaultProvider : "codex-default"),
-        slotIdx: meta?.slotIdx ?? 0,
-        model: cfg.model || meta?.model || null,
+        providerId: targetProviderId ?? "codex-default",
+        slotIdx: resolvedSlotIdx,
+        model: resolvedModel,
         cwd: cfg.cwd || meta?.cwd || process.cwd(),
         sandbox: cfg.sandbox || meta?.sandbox || "read-only",
-        ephemeral: cfg.ephemeral ?? meta?.ephemeral ?? false,
+        ephemeral: resolvedEphemeral,
         transport: "app-server",
       });
       const prevTotal = this.threadTokenTotals.get(cfg.threadId);
@@ -1603,6 +1976,8 @@ export class CodexAppServer {
     this.threadTokenTotals.clear();
     this.threadLastUsage.clear();
     this.retiredTurnIds.clear();
+    this.activeTuiThreads.clear();
+    this.compactedThreads.clear();
   }
 }
 
@@ -1734,13 +2109,33 @@ export async function runDoctor(env = process.env) {
 export function createMcpHandler(env = process.env) {
   const router = ProviderRouter.fromEnvironment(env);
   const backend = new CodexAppServer(env, router);
+  const inFlightRequests = new Map();
 
   async function handle(msg) {
-    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
-      return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request." } };
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      const validId =
+        msg &&
+        typeof msg === "object" &&
+        !Array.isArray(msg) &&
+        (typeof msg.id === "string" || typeof msg.id === "number" || msg.id === null)
+          ? msg.id
+          : null;
+      return { jsonrpc: "2.0", id: validId, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request." } };
     }
+    const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
     const { id, method, params } = msg;
-    if (method === "notifications/initialized" || method === "notifications/cancelled") return null;
+    if (hasId && typeof id !== "string" && typeof id !== "number" && id !== null) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id." } };
+    }
+    if (method === "notifications/cancelled") {
+      const reqId = params?.requestId;
+      if (reqId !== undefined && reqId !== null) {
+        inFlightRequests.get(reqId)?.abort(new Error(params?.reason || "MCP request cancelled by client."));
+      }
+      return null;
+    }
+    // JSON-RPC 2.0 §4.1: Servers MUST NOT reply to any Notification (a request object without an `id` member).
+    if (!hasId || method === "notifications/initialized") return null;
     if (method === "initialize") {
       return {
         jsonrpc: "2.0",
@@ -1777,39 +2172,61 @@ export function createMcpHandler(env = process.env) {
         }];
         return { jsonrpc: "2.0", id, result: { contents } };
       } catch (err) {
-        return { jsonrpc: "2.0", id, error: { code: -32603, message: `Failed to read usage app resource: ${err.message}` } };
+        return { jsonrpc: "2.0", id, error: { code: -32603, message: `Failed to read usage app resource: ${router.redact(err.message)}` } };
       }
     }
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     if (method === "tools/call") {
+      const rawToolArgs = params?.arguments === undefined ? {} : params.arguments;
+      if (!rawToolArgs || typeof rawToolArgs !== "object" || Array.isArray(rawToolArgs)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: `arguments` must be a JSON object." },
+        };
+      }
+      const ac = new AbortController();
+      if (id !== null) inFlightRequests.set(id, ac);
       try {
         let text;
-        if (params?.name === "codex_exec") text = await backend.exec(params.arguments);
-        else if (params?.name === "codex_review") text = await backend.review(params.arguments);
-        else if (params?.name === "codex_thread") text = await backend.threadAction(params.arguments);
+        if (params?.name === "codex_exec") text = await backend.exec(rawToolArgs, { signal: ac.signal });
+        else if (params?.name === "codex_review") text = await backend.review(rawToolArgs, { signal: ac.signal });
+        else if (params?.name === "codex_thread") text = await backend.threadAction(rawToolArgs, { signal: ac.signal });
         else if (params?.name === "codex_ledger") {
+          const ledgerCfg = validateLedgerArgs(rawToolArgs);
           const poolHealth = router.enabled ? router.getPoolHealth() : [];
-          const limit = params.arguments?.limit;
-          const structuredContent = await summarizeLedgerData(limit, env, { poolHealth });
-          text = formatLedgerSummary(structuredContent, params.arguments?.format === "json" ? "json" : "text");
+          const structuredContent = await summarizeLedgerData(ledgerCfg.limit, env, { poolHealth });
+          text = formatLedgerSummary(structuredContent, ledgerCfg.format);
+          if (ac.signal.aborted) return null;
           return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], structuredContent, isError: false } };
         } else {
           return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } };
         }
+        if (ac.signal.aborted) return null;
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: false } };
       } catch (err) {
+        if (ac.signal.aborted) return null;
         return {
           jsonrpc: "2.0",
           id,
-          result: { content: [{ type: "text", text: `Error: ${router.redact(err.message)}` }], isError: true },
+          result: { content: [{ type: "text", text: `Error: ${router.redact(err?.message || String(err))}` }], isError: true },
         };
+      } finally {
+        if (id !== null) inFlightRequests.delete(id);
       }
     }
-    if (id === undefined) return null;
     return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
-  return { handle, close: () => backend.close() };
+  return {
+    handle,
+    redact: (s) => router.redact(s),
+    close: () => {
+      for (const [, ac] of inFlightRequests) ac.abort(new Error("MCP server closing."));
+      inFlightRequests.clear();
+      backend.close();
+    },
+  };
 }
 
 const HELP_TEXT = `${SERVER_NAME} v${SERVER_VERSION}
@@ -1850,7 +2267,7 @@ if (isDirectEntrypoint()) {
     process.stdout.write(`${res.output}\n`);
     process.exitCode = res.ok ? 0 : 1;
   } else {
-    const { handle, close } = createMcpHandler();
+    const { handle, redact, close } = createMcpHandler();
     const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
     let inFlight = 0;
     let stdinClosed = false;
@@ -1864,7 +2281,9 @@ if (isDirectEntrypoint()) {
       try {
         msg = JSON.parse(trimmed);
       } catch (err) {
-        process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } })}\n`);
+        process.stdout.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: redact(err?.message || "Parse error") } })}\n`,
+        );
         return;
       }
       inFlight += 1;
@@ -1874,7 +2293,7 @@ if (isDirectEntrypoint()) {
       } catch (err) {
         if (msg?.id !== undefined) {
           process.stdout.write(
-            `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: err?.message || "Internal error" } })}\n`,
+            `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: redact(err?.message || "Internal error") } })}\n`,
           );
         }
       } finally {

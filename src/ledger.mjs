@@ -244,8 +244,8 @@ export async function summarizeLedgerData(limit = 20, env = process.env, options
   const totalCostOut = totals.pricedRuns > 0 ? round6(totals.totalEstimatedCost) : null;
   const totalSavingsOut = totals.pricedRuns > 0 ? round6(totals.totalEstimatedSavings) : null;
 
-  const parsedLimit = typeof limit === "number" && Number.isFinite(limit) ? Math.floor(limit) : 20;
-  const count = parsedLimit === 0 ? 0 : Math.max(1, Math.min(100, parsedLimit));
+  const parsedLimit = typeof limit === "number" && Number.isFinite(limit) ? limit : 20;
+  const count = parsedLimit === 0 ? 0 : parsedLimit < 0 ? 20 : Math.max(1, Math.min(100, Math.floor(parsedLimit)));
   const recent = count === 0 ? [] : rows.slice(-count);
 
   return {

@@ -1319,3 +1319,321 @@ test("orchestrator skill, always-on rule, and README document the failure self-s
     assert.match(doc, /providers\.json[\s\S]{0,120}(?:preserve|keep|intact|non-destructive)/i, `${label} must require non-destructive providers.json edits`);
   }
 });
+
+test("JSON-RPC 2.0 notification compliance, null/unknown arguments rejection, MCP cancellation, wedged RPC recovery, UTF-8/bounded/symlink diff, compact ledger, uncached fork, and TDQS descriptions", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-audit-reg-"));
+  const ledgerPath = join(tempDir, "ledger.jsonl");
+  const mockPath = join(tempDir, "mock-audit.mjs");
+
+  const mockScript = `
+import { existsSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+const threadInfo = new Map();
+const activeTimers = new Map();
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "mock/audit" } });
+  } else if (msg.method === "thread/start") {
+    if (process.env.WEDGE_ONCE_FILE && !existsSync(process.env.WEDGE_ONCE_FILE)) {
+      writeFileSync(process.env.WEDGE_ONCE_FILE, "1");
+      // Intentionally never reply to thread/start to simulate a wedged app-server!
+      return;
+    }
+    const id = "thr_aud_" + (++seq);
+    const mp = msg.params.modelProvider;
+    threadInfo.set(id, { mp, cfg: msg.params.config?.model_providers?.[mp] || null, turns: 0 });
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "thread/fork") {
+    const id = "thr_forked_" + (++seq);
+    const mp = msg.params.modelProvider;
+    threadInfo.set(id, { mp, cfg: msg.params.config?.model_providers?.[mp] || null, turns: 0 });
+    send({ id: msg.id, result: { thread: { id } } });
+  } else if (msg.method === "thread/compact/start") {
+    const { threadId } = msg.params;
+    const turnId = "tc_" + (++seq);
+    send({ id: msg.id, result: {} });
+    send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+    send({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: 1200, cachedInputTokens: 200, outputTokens: 60 },
+          total: { inputTokens: 6200, cachedInputTokens: 1200, outputTokens: 160 },
+        },
+      },
+    });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  } else if (msg.method === "turn/start") {
+    const { threadId, input, model } = msg.params;
+    const text = input[0].text;
+    const turnId = "tu_" + (++seq);
+    const info = threadInfo.get(threadId) || { mp: "missing", cfg: null, turns: 0 };
+
+    if (text === "HANG_CANCEL") {
+      send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+      const tm = setTimeout(() => {
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+      }, 10_000);
+      activeTimers.set(turnId, { threadId, tm });
+      return;
+    }
+
+    if (text === "ROTATE_404_KEEP_THREAD" && model === "m-old") {
+      send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: "404 Not Found: model m-old does not exist" } } } });
+      return;
+    }
+
+    info.turns += 1;
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    send({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: 5000, cachedInputTokens: 1000, outputTokens: 100 },
+          total: { inputTokens: 5000 * info.turns, cachedInputTokens: 1000 * info.turns, outputTokens: 100 * info.turns },
+        },
+      },
+    });
+    send({
+      method: "item/completed",
+      params: {
+        threadId,
+        turnId,
+        item: {
+          type: "agentMessage",
+          text:
+            "mp=" +
+            Boolean(info.cfg?.env_key) +
+            "|model=" +
+            model +
+            "|turns=" +
+            info.turns +
+            "|utf8=" +
+            text.includes("UTF8_VIETNAMESE_OK") +
+            "|trunc=" +
+            text.includes("Diff truncated") +
+            "|leakedSym=" +
+            text.includes("SYMLINK_EXTERNAL_SECRET_PAYLOAD"),
+        },
+      },
+    });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+  } else if (msg.method === "turn/interrupt") {
+    const entry = activeTimers.get(msg.params.turnId);
+    if (entry) {
+      clearTimeout(entry.tm);
+      activeTimers.delete(msg.params.turnId);
+      send({ method: "turn/completed", params: { threadId: entry.threadId, turn: { id: msg.params.turnId, status: "interrupted", items: [] } } });
+    }
+    send({ id: msg.id, result: {} });
+  }
+});
+`;
+  await writeFile(mockPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    CODEX_LEDGER_FILE: ledgerPath,
+    CODEX_ROTATION_STATE_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "p1",
+      providers: {
+        p1: {
+          name: "AuditProv",
+          baseUrl: "https://audit.example.com/v1",
+          wireApi: "responses",
+          reviewMode: "diff",
+          model: "m-old",
+          fallbackModels: ["m-new"],
+          keyEnv: "AUD_KEY",
+        },
+      },
+    }),
+    AUD_KEY: "audit_secret_key_val_123",
+  });
+
+  try {
+    // 1. JSON-RPC 2.0 notifications never receive responses; invalid envelopes & non-object arguments return proper codes
+    assert.equal(await handler.handle({ jsonrpc: "2.0", method: "ping" }), null);
+    assert.equal(await handler.handle({ jsonrpc: "2.0", method: "tools/list" }), null);
+    const batchErr = await handler.handle([{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+    assert.equal(batchErr.error.code, -32600);
+    const noMethodErr = await handler.handle({ jsonrpc: "2.0", id: 2 });
+    assert.equal(noMethodErr.error.code, -32600);
+    const badIdErr = await handler.handle({ jsonrpc: "2.0", id: { bad: true }, method: "ping" });
+    assert.equal(badIdErr.error.code, -32600);
+    assert.equal(badIdErr.id, null);
+    const nullArgsErr = await handler.handle({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: null },
+    });
+    assert.equal(nullArgsErr.error.code, -32602);
+
+    // 2. Runtime additionalProperties: false and strict boolean/number checks
+    assert.throws(() => validateExecArgs({ prompt: "hi", threadId: "typo" }, {}), /Unknown argument "threadId"/);
+    assert.throws(() => validateExecArgs({ prompt: "hi", ephemeral: "false" }, {}), /`ephemeral` must be a boolean/);
+    assert.throws(() => validateReviewArgs({ cwd: tempDir, uncommitted: false }, {}), /When `uncommitted` is false/);
+    const badLedger = await handler.handle({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "codex_ledger", arguments: { limit: -1 } },
+    });
+    assert.equal(badLedger.result.isError, true);
+    assert.match(badLedger.result.content[0].text, /non-negative/);
+
+    // 3. Same-slot in-call 404 model rotation preserves existing thread_id and multi-turn count
+    const seed = await handler.handle({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "seed-turn", model: "m-old", ephemeral: false, cwd: tempDir } },
+    });
+    const tid = seed.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    assert.match(seed.result.content[0].text, /turns=1/);
+
+    const rotatedKeep = await handler.handle({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "ROTATE_404_KEEP_THREAD", thread_id: tid, cwd: tempDir } },
+    });
+    assert.equal(rotatedKeep.result.isError, false);
+    const tidAfter = rotatedKeep.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    assert.equal(tidAfter, tid, "same-slot 404 model rotation must preserve thread_id");
+    assert.match(rotatedKeep.result.content[0].text, /model=m-new\|turns=2/);
+
+    // 4. Compaction logs token spend to cost-ledger.jsonl
+    const comp = await handler.handle({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "compact", thread_id: tid } },
+    });
+    assert.equal(comp.result.isError, false);
+    const ledgerEntries = (await readFile(ledgerPath, "utf8")).trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(ledgerEntries.some((r) => r.effort === "compact" && r.outputTokens === 60), "compaction tokens must be recorded in ledger");
+
+    // 5. Forking an uncached persisted thread (meta === null) still injects provider override
+    const uncachedFork = await handler.handle({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "fork", thread_id: "persisted_from_disk_99" } },
+    });
+    assert.equal(uncachedFork.result.isError, false);
+    const forkedId = uncachedFork.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+    const runOnFork = await handler.handle({
+      jsonrpc: "2.0",
+      id: 14,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "after-uncached-fork", thread_id: forkedId, cwd: tempDir } },
+    });
+    assert.equal(runOnFork.result.isError, false);
+    assert.match(runOnFork.result.content[0].text, /mp=true/);
+
+    // 6. MCP notifications/cancelled aborts in-flight turn immediately, suppresses response, and unlocks thread_id
+    const cancelPromise = handler.handle({
+      jsonrpc: "2.0",
+      id: 15,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "HANG_CANCEL", thread_id: tid, cwd: tempDir } },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    // Mid-turn fork on active thread must be rejected before cancellation
+    const midFork = await handler.handle({
+      jsonrpc: "2.0",
+      id: 16,
+      method: "tools/call",
+      params: { name: "codex_thread", arguments: { action: "fork", thread_id: tid } },
+    });
+    assert.equal(midFork.result.isError, true);
+    assert.match(midFork.result.content[0].text, /while a turn is in flight/);
+
+    await handler.handle({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 15 } });
+    const cancelledRes = await cancelPromise;
+    assert.equal(cancelledRes, null, "cancelled request must not emit a response");
+
+    const afterCancel = await handler.handle({
+      jsonrpc: "2.0",
+      id: 17,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "unlocked-after-cancel", thread_id: tid, cwd: tempDir } },
+    });
+    assert.equal(afterCancel.result.isError, false);
+
+    // 7. UTF-8 untracked filename, symlink non-dereference, & bounded oversized untracked file in codex_review diff mode
+    const gitDir = join(tempDir, "utf8-repo");
+    const outsideSecretFile = join(tempDir, "outside-secret.txt");
+    await writeFile(outsideSecretFile, "SYMLINK_EXTERNAL_SECRET_PAYLOAD\n", "utf8");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(gitDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: gitDir });
+    await writeFile(join(gitDir, "báo_cáo.txt"), "UTF8_VIETNAMESE_OK\n", "utf8");
+    try {
+      await symlink(outsideSecretFile, join(gitDir, "aaa_symlink.txt"));
+    } catch (err) {
+      if (process.platform !== "win32" || err?.code !== "EPERM") throw err;
+    }
+    await writeFile(join(gitDir, "zzz_huge.txt"), `${"H".repeat(350_000)}\n`, "utf8");
+    const utf8Rev = await handler.handle({
+      jsonrpc: "2.0",
+      id: 18,
+      method: "tools/call",
+      params: { name: "codex_review", arguments: { cwd: gitDir, mode: "diff" } },
+    });
+    assert.equal(utf8Rev.result.isError, false);
+    assert.match(utf8Rev.result.content[0].text, /utf8=true\|trunc=true\|leakedSym=false/);
+
+    // 8. TDQS completeness invariants across all 4 tool definitions
+    for (const tool of TOOLS) {
+      assert.match(tool.description, /^(?:Execute|Review|Control|Read)\b/, `${tool.name} must start with imperative verb`);
+      assert.match(tool.description, /Call this tool/i, `${tool.name} must state when to call`);
+      assert.match(tool.description, /do not call it/i, `${tool.name} must state when not to call`);
+      assert.match(
+        tool.description,
+        /Use `codex_[a-z]+` for[\s\S]+use `codex_[a-z]+`(?: or `codex_[a-z]+`)? instead when/i,
+        `${tool.name} must disambiguate siblings`,
+      );
+      assert.match(tool.description, /Returns /i, `${tool.name} must describe return format`);
+      assert.match(tool.description, /Common errors/i, `${tool.name} must describe common errors`);
+    }
+  } finally {
+    handler.close();
+  }
+
+  // 9. Wedged thread/start timeout resets app-server child so the next call respawns and succeeds
+  const wedgeFlag = join(tempDir, "wedged-once");
+  const wedgeServer = new CodexAppServer({
+    ...process.env,
+    CODEX_NODE_SCRIPT: mockPath,
+    WEDGE_ONCE_FILE: wedgeFlag,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_FILE: "off",
+  });
+  try {
+    await assert.rejects(
+      () => wedgeServer.exec({ prompt: "first", timeout_ms: 5_000, cwd: tempDir }),
+      /timed out/,
+    );
+    const recovered = await wedgeServer.exec({ prompt: "second", timeout_ms: 5_000, cwd: tempDir });
+    assert.match(recovered, /turns=1/);
+  } finally {
+    wedgeServer.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

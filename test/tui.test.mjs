@@ -603,3 +603,157 @@ test("spawnInPty live smoke check provides a real TTY on the current OS", async 
   assert.match(clean, /PTY_IS_TTY=true/);
   assert.match(clean, /STRIPPED=undefined/);
 });
+
+test("TUI multi-turn resume preserves session_meta.model_provider, blocks concurrent turns on the same thread_id, and Windows .cmd shim forces stdin + CRT quoting", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "codex-tui-resume-"));
+  const codexHome = join(tempDir, "codex-home");
+  const mockTuiPath = join(tempDir, "mock-resume-tui.mjs");
+  const { resolveCodexSpawn } = await import("../src/server.mjs");
+
+  const mockScript = `
+import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+const isResume = args[0] === "resume";
+const configs = [];
+for (let i = 0; i < args.length; i++) if (args[i] === "-c" && args[i + 1]) configs.push(args[i + 1]);
+const findCfg = (p) => { const h = configs.find((c) => c.startsWith(p)); return h ? JSON.parse(h.slice(p.length)) : null; };
+const runtimeMp = findCfg("model_provider=");
+const envKey = runtimeMp ? findCfg("model_providers." + runtimeMp + ".env_key=") : null;
+const otherKeys = Object.keys(process.env).filter((k) => k.startsWith("__AGY_CODEX_KEY_") && k !== envKey);
+
+let prompt = "";
+let resumeId = null;
+const fv = new Set(["-m", "-s", "-a", "-C", "-c"]);
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--") { prompt = args[i + 1] || ""; break; }
+  if (fv.has(args[i])) { i++; continue; }
+  if (args[i].startsWith("-")) continue;
+  if (args[i] === "resume") continue;
+  if (isResume && !resumeId) { resumeId = args[i]; continue; }
+  prompt = args[i];
+}
+
+const sessDir = join(process.env.CODEX_HOME, "sessions", "2027", "01", "02");
+mkdirSync(sessDir, { recursive: true });
+const sid = isResume ? resumeId : "019c0000-1111-2222-3333-444455556666";
+const file = join(sessDir, "rollout-" + sid + ".jsonl");
+
+if (isResume) {
+  const firstLine = JSON.parse(readFileSync(file, "utf8").split(/\\r?\\n/)[0]);
+  const expectedMp = firstLine.payload.model_provider;
+  if (runtimeMp !== expectedMp) {
+    // Real codex-cli 0.180.0 blocks on "Model provider unavailable" when runtimeProviderId changes!
+    appendFileSync(file, JSON.stringify({
+      type: "event_msg",
+      payload: { type: "task_complete", error: { message: "Model provider unavailable: expected " + expectedMp + " got " + runtimeMp } },
+    }) + "\\n", "utf8");
+    setInterval(() => {}, 1000);
+  } else {
+    const delay = prompt === "SLOW_RESUME" ? 250 : 10;
+    setTimeout(() => {
+      appendFileSync(file, [
+        JSON.stringify({ type: "token_usage_record", payload: { model: "m1", turn_token_usage: { input_tokens: 2000, cached_input_tokens: 1500, output_tokens: 50 } } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "resumed_ok|otherKeys=" + otherKeys.length + "|prompt=" + prompt } }),
+      ].join("\\n") + "\\n", "utf8");
+    }, delay);
+    setInterval(() => {}, 1000);
+  }
+} else {
+  writeFileSync(file, [
+    JSON.stringify({ type: "session_meta", payload: { id: sid, model_provider: runtimeMp, cwd: process.cwd() } }),
+    JSON.stringify({ type: "token_usage_record", payload: { model: "m1", turn_token_usage: { input_tokens: 1200, cached_input_tokens: 0, output_tokens: 40 } } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "turn1_ok|otherKeys=" + otherKeys.length } }),
+  ].join("\\n") + "\\n", "utf8");
+  setInterval(() => {}, 1000);
+}
+`;
+  await writeFile(mockTuiPath, mockScript, "utf8");
+
+  const handler = createMcpHandler({
+    ...process.env,
+    CODEX_HOME: codexHome,
+    CODEX_TUI_SCRIPT: mockTuiPath,
+    CODEX_LEDGER_FILE: "off",
+    CODEX_PROVIDERS_JSON: JSON.stringify({
+      defaultProvider: "tp",
+      providers: {
+        tp: {
+          name: "TuiMulti",
+          baseUrl: "https://tp.example.com/v1",
+          wireApi: "responses",
+          transport: "tui",
+          model: "m1",
+          keyEnv: ["TK_A", "TK_B"],
+        },
+      },
+    }),
+    TK_A: "secret_tui_slot_a",
+    TK_B: "secret_tui_slot_b",
+  });
+
+  try {
+    const t1 = await handler.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "seed", cwd: tempDir } },
+    });
+    assert.equal(t1.result.isError, false);
+    assert.match(t1.result.content[0].text, /turn1_ok\|otherKeys=0/);
+    const tid = t1.result.content[0].text.match(/\[thread_id: ([^\]]+)\]/)[1];
+
+    // Turn 2 reuses exact session_meta.model_provider and blocks overlapping Turn 3 on the same thread_id
+    const slowTurn2 = handler.handle({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "SLOW_RESUME", thread_id: tid, cwd: tempDir } },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const overlap = await handler.handle({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "codex_exec", arguments: { prompt: "CONCURRENT", thread_id: tid, cwd: tempDir } },
+    });
+    assert.equal(overlap.result.isError, true);
+    assert.match(overlap.result.content[0].text, /already has an active turn/);
+
+    const t2 = await slowTurn2;
+    assert.equal(t2.result.isError, false);
+    assert.match(t2.result.content[0].text, /resumed_ok\|otherKeys=0\|prompt=SLOW_RESUME/);
+
+    // Windows .cmd shim quoting & metacharacter defense
+    const fakeShim = join(tempDir, "codex.cmd");
+    await writeFile(fakeShim, "@echo off\r\n", "utf8");
+    assert.throws(
+      () => resolveCodexSpawn(fakeShim, ["-m", "%__AGY_CODEX_KEY_1%"], { PATH: tempDir }, "win32"),
+      /unsafe Windows cmd\.exe expansion/,
+    );
+    assert.throws(
+      () => resolveCodexSpawn(fakeShim, ["--", "line1\nline2"], { PATH: tempDir }, "win32"),
+      /unsafe Windows cmd\.exe expansion/,
+    );
+    const forceBuilt = buildTuiArgs({
+      model: "m1",
+      sandbox: "read-only",
+      cwd: "C:\\My App (x86) .gemini",
+      effort: "high",
+      providerMeta: { id: "p", name: "Corp (Prod) & Co", baseUrl: "https://a.example.com/v1", wireApi: "responses", codexEnvKey: "__K1" },
+      runtimeProviderId: "agy_p_k1_1",
+      prompt: "hello&calc.exe %__AGY_CODEX_KEY_1%\nline2",
+      platform: "win32",
+      forceStdin: true,
+    });
+    assert.equal(forceBuilt.deliverViaStdin, true);
+    assert.ok(!forceBuilt.args.some((a) => a.includes("calc.exe")), "forceStdin must keep prompt out of .cmd argv");
+    assert.ok(forceBuilt.args.includes(`projects={${JSON.stringify("C:\\My App (x86) .gemini")}={trust_level="trusted"}}`));
+    const safeCmdResolved = resolveCodexSpawn(fakeShim, forceBuilt.args, { PATH: tempDir }, "win32");
+    assert.match(safeCmdResolved.args[4], /projects=\{/);
+  } finally {
+    handler.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

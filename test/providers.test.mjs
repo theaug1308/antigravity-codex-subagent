@@ -672,3 +672,93 @@ test("model rotation on definite 404 model-not-supported: rotates once per model
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("snake_case codex_error_info classification, longest-first secret redaction, Windows case-insensitive keyEnv stripping, scoped TUI childEnv, and AbortSignal cancellation", async () => {
+  // 1. Real codex-cli 0.180.0 rollout snake_case codex_error_info variants
+  assert.equal(
+    classifyError({ message: "The model 'bad-primary' does not exist", codexErrorInfo: "model_not_found" }),
+    "model_unavailable",
+  );
+  assert.equal(
+    classifyError({ message: "Model disabled", codexErrorInfo: "model_not_supported" }),
+    "model_unavailable",
+  );
+  assert.equal(
+    classifyError({ message: "Quota hit", codexErrorInfo: "usage_limit_exceeded" }),
+    "rate_limit",
+  );
+  assert.equal(
+    classifyError({ message: "Spend limit", codexErrorInfo: "api_key_spend_limit_exceeded" }),
+    "rate_limit",
+  );
+  assert.equal(
+    classifyError({ message: "Upstream busy", codexErrorInfo: "server_overloaded" }),
+    "provider_down",
+  );
+  // HTTP 400/403 must still remain fatal even if codexErrorInfo mentions model
+  assert.equal(
+    classifyError({ statusCode: 403, message: "403 Forbidden", codexErrorInfo: "model_not_found" }),
+    "fatal",
+  );
+
+  // 2. Prefix secret must never leave suffix of longer secret unredacted
+  const router = new ProviderRouter(
+    {
+      defaultProvider: "p1",
+      fallbackOrder: ["p1", "p2", "p2"],
+      providers: {
+        p1: {
+          baseUrl: "https://p1.example.com/v1",
+          wireApi: "responses",
+          model: "m1",
+          keyEnv: "PREFIX_POOL",
+        },
+        p2: {
+          baseUrl: "https://p2.example.com/v1",
+          wireApi: "chat",
+          model: "m2",
+          keyEnv: "other_corp_auth",
+        },
+      },
+    },
+    {
+      PREFIX_POOL: "tok_abc123,tok_abc123_SUPER_SECRET_SUFFIX",
+      OTHER_CORP_AUTH: "corp_upper_secret_value_999",
+      other_corp_auth: process.platform === "win32" ? undefined : "corp_upper_secret_value_999",
+    },
+  );
+  const redacted = router.redact("Auth failed for tok_abc123_SUPER_SECRET_SUFFIX and tok_abc123");
+  assert.ok(!redacted.includes("SUPER_SECRET_SUFFIX"), "longer secret suffix must be redacted before shorter prefix");
+  assert.equal(redacted, "Auth failed for [REDACTED_KEY] and [REDACTED_KEY]");
+
+  if (process.platform === "win32") {
+    assert.equal(router.childEnv.OTHER_CORP_AUTH, undefined, "case-mismatched source env var must be stripped on win32");
+  }
+
+  // 3. Scoped TUI childEnv keeps only the active slot's synthetic env var
+  const slot1Key = router.providers.get("p1").slots[0].codexEnvKey;
+  const slot2Key = router.providers.get("p1").slots[1].codexEnvKey;
+  const scoped = router.getScopedChildEnv(slot1Key);
+  assert.equal(scoped[slot1Key], "tok_abc123");
+  assert.equal(scoped[slot2Key], undefined, "inactive key slots must not be exposed in scoped TUI childEnv");
+
+  // 4. Duplicate fallbackOrder entries are deduplicated and AbortSignal stops fallback retries
+  assert.equal(router.buildCandidateSequence("p1").length, 2);
+  const ac = new AbortController();
+  let attempts = 0;
+  await assert.rejects(
+    () =>
+      router.execute(
+        "p1",
+        null,
+        async () => {
+          attempts += 1;
+          ac.abort(new Error("user cancelled"));
+          throw new Error("503 Service Unavailable");
+        },
+        { signal: ac.signal },
+      ),
+    /user cancelled/,
+  );
+  assert.equal(attempts, 1, "cancelled request must not retry fallback providers");
+});
